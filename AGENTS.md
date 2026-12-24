@@ -1,6 +1,6 @@
 # Working agreement for future contributors
 
-This repository is currently a **Markdown-only planning package**. A planning request does not authorize a build. When the user explicitly starts implementation, follow the process below for the assigned scope. A later instruction to build is sufficient. No extra confirmation is needed for routine work within that scope.
+This repository contains the approved Krikbuzz Live implementation plan and its application source. Follow the process below for the assigned scope. The user has authorized implementation. Routine work within that scope may proceed.
 
 ## Pick up one work item
 
