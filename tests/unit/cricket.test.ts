@@ -149,6 +149,7 @@ describe('SCORE-2 innings and cycle lifecycle', () => {
     expect(result.scoreboard).toMatchObject({ runs: 0, wickets: 0, overs: '0.1', target: null, matchCycle: 2 });
     expect(result.firstInnings).toBeNull();
     expect(computeScorecard([...firstOver, ...dots, ...chase, next], context)).toEqual(result.scoreboard);
+    expect(computeScorecard([next], context)).toEqual(result.scoreboard);
   });
 
   it('closes innings on the tenth wicket, never selecting a dismissed player again', () => {

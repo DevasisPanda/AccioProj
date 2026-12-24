@@ -296,7 +296,14 @@ export function applyDelivery(previous: MatchState, ball: Delivery): DeliveryTra
 }
 
 export function rebuildMatchState(balls: readonly Delivery[], context: MatchContext): MatchState {
-  return balls.reduce((state, ball) => applyDelivery(state, ball).state, initialState(context));
+  let state = initialState(context);
+  const first = balls[0];
+  // A retained cycle may be folded independently, but it must begin at its first delivery.
+  if (first && first.matchCycle > 1 && first.innings === 1 && first.overNumber === 1
+    && Number.isSafeInteger(first.seq) && first.seq > 1) {
+    state = startInnings(context, first.matchCycle, 1, first.seq - 1, null);
+  }
+  return balls.reduce((current, ball) => applyDelivery(current, ball).state, state);
 }
 
 export function computeScorecard(balls: readonly Delivery[], context: MatchContext): Scoreboard {

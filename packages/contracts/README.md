@@ -49,6 +49,7 @@ These complete the requested screens. X01 is explicitly requested in prompt step
 | X03 | `GET /api/matches/:id/summaries?cycle=<n>` | Public, default visible cycle. 200 `{summaries: Summary[]}` ordered by innings. |
 | X04 | `POST /api/push/subscribe` | Bearer `{matchId,subscription:{endpoint,keys:{p256dh,auth}}}`. 201 new, 200 same-owner renewal, `{subscribed:true}`. |
 | X05 | `DELETE /api/push/subscribe` | Bearer `{matchId,endpoint}`. 204 idempotent removal for this user and match only. |
+| X06 | `GET /api/push/key` | Public. 200 `{publicKey: string \| null}`. A null key means wicket alerts are unavailable. |
 
 Bad limit, cycle or subscription shape gives 400. Unknown match gives 404. Reject attempts to take over another user's subscription. Never return subscription secrets in a public payload.
 
