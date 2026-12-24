@@ -18,6 +18,8 @@ from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.error import URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from urllib.parse import urlsplit
 
 
@@ -41,11 +43,15 @@ SUITES = {
     "integration": "test:integration",
     "contract": "test:contract",
     "providers": "test:providers",
+    "e2e": "test:e2e",
 }
 LIVE_GATES = ("HTTP-3", "LOAD-1", "LOAD-2")
 SCALE_GATES = ("SCALE-1", "LOAD-1", "LOAD-2", "CHAT-1")
 BASE_FILES = ("tests/unit/contracts.test.ts", "tests/unit/config.test.ts")
 SECRET_ENV = re.compile(r"SECRET|PASSWORD|TOKEN|API_KEY|DATABASE_URL|REDIS_URL|PRIVATE_KEY", re.I)
+PUBLIC_SMOKE_PATHS = ("H01", "H04", "H05", "H07")
+MANUAL_RELEASE_GATES = {"UI-1", "BONUS-1", "BONUS-2", "BONUS-3", "RUN-1", "REL-1"}
+MANUAL_ONLY_GATES = {"BONUS-2", "BONUS-3", "RUN-1"}
 
 
 @dataclass
@@ -148,7 +154,9 @@ def select_gates(args: argparse.Namespace, root: Path) -> list[str]:
     elif args.profile == "scale":
         selected = list(SCALE_GATES)
     else:
-        selected = [gate for gate in GATES if gate == "BASE-1" or available_bindings(root, gate)]
+        realtime = (root / "tests" / "realtime" / "load.ts").is_file() and (root / "apps/server/src/main.ts").is_file()
+        selected = [gate for gate in GATES if gate == "BASE-1" or available_bindings(root, gate)
+                    or realtime and gate in ("LOAD-1", "LOAD-2")]
     if args.profile in ("live", "scale"):
         allowed = LIVE_GATES if args.profile == "live" else SCALE_GATES
         if any(gate not in allowed for gate in selected):
@@ -197,6 +205,23 @@ def sanitize(text: str, environment: dict[str, str]) -> str:
     text = re.sub(r"(?i)(\"?(?:password|token|api[_-]?key|authorization|endpoint|message|prompt|text)\"?\s*[:=]\s*)"
                   r"(\"[^\"]*\"|'[^']*'|\S+)", r"\1[redacted]", text)
     return text
+
+
+def configured_provider(environment: dict[str, str], root: Path) -> bool:
+    settings = {}
+    dotenv = root / ".env"
+    if dotenv.is_file():
+        for line in dotenv.read_text(encoding="utf-8", errors="replace").splitlines():
+            key, separator, value = line.partition("=")
+            if separator and key.strip() in ("LLM_MODE", "LLM_PROVIDER", "LLM_API_KEY", "LLM_MODEL"):
+                settings[key.strip()] = value.strip().strip("\"'")
+    settings.update({key: value for key, value in environment.items() if key.startswith("LLM_")})
+    required = ("LLM_PROVIDER", "LLM_API_KEY", "LLM_MODEL")
+    return settings.get("LLM_MODE") == "real" and all(
+        settings.get(key, "").strip()
+        and not re.search(r"^(replace[-_ ]with|change[-_ ]me|your[-_ ]|example|placeholder)", settings[key], re.I)
+        for key in required
+    )
 
 
 def terminate(process: subprocess.Popen) -> None:
@@ -252,6 +277,30 @@ def collect_vitest(path: Path) -> list[dict]:
     return assertions
 
 
+def collect_playwright(path: Path) -> list[dict]:
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assertions = []
+
+    def walk(suite: dict, parents: list[str]) -> None:
+        names = [*parents, suite.get("title", "")]
+        for spec in suite.get("specs", []):
+            name = " ".join([*names, spec["title"]])
+            for test in spec["tests"]:
+                attempts = test["results"]
+                status = "pending" if not attempts else attempts[-1]["status"]
+                if status not in ("passed", "skipped", "pending"):
+                    status = "failed"
+                if test.get("status") == "flaky":
+                    status = "failed"
+                assertions.append({"file": spec.get("file", ""), "name": name, "status": status})
+        for child in suite.get("suites", []):
+            walk(child, names)
+
+    for suite in report["suites"]:
+        walk(suite, [])
+    return assertions
+
+
 def evaluate_assertions(entries: list[dict], expected: int = 1) -> tuple[str, int, int, int, str]:
     counts = Counter(entry["status"] for entry in entries)
     observed = counts["passed"] + counts["failed"]
@@ -291,17 +340,63 @@ def assess_load(expected_pairs: set[tuple[str, int]], samples: list[dict]) -> di
 
 
 def assess_reconnects(records: list[dict]) -> bool:
-    if len(records) != 10 or len({row["clientId"] for row in records}) != 10:
+    if len(records) != 10 or {row["clientId"] for row in records} != set(range(41, 51)):
         return False
     for row in records:
-        expected = list(range(row["lastApplied"] + 1, row["syncHead"] + 1))
-        if not expected or row["expectedSeqs"] != expected or row["observedSeqs"] != expected:
+        last, head = row["lastApplied"], row["syncHead"]
+        if type(last) is not int or type(head) is not int or not 0 <= last < head:
             return False
-        if row.get("gaps") or row.get("duplicates") or row.get("outOfOrder"):
+        expected = row["expectedSeqs"]
+        if len(expected) != head - last or row["observedSeqs"] != expected:
             return False
-        if "resumedAt" in row and row["resumedAt"] - row["disconnectedAt"] < 15_000:
+        if any(seq != last + index for index, seq in enumerate(expected, 1)):
+            return False
+        if any(row.get(field) != 0 for field in ("gaps", "duplicates", "outOfOrder")):
+            return False
+        disconnected, resumed = row.get("disconnectedAt"), row.get("resumedAt")
+        if type(disconnected) is not int or type(resumed) is not int or resumed - disconnected < 15_000:
             return False
     return True
+
+
+def expected_live_matrix(report: dict, durable_history: list[dict], reconnects: list[dict]) -> set[tuple[str, int]]:
+    """Recreate the sample matrix from stored deliveries and the ten reconnect cursors."""
+    start, first, final, end = (report[key] for key in ("start", "firstEnd", "finalStart", "end"))
+    if not all(type(value) is int for value in (start, first, final, end)):
+        raise ValueError("Invalid load window")
+    if start < 0 or first - start < 30 or final < first or end - final < 10 or end - start != len(durable_history):
+        raise ValueError("Insufficient live measurement windows")
+    for seq, ball in enumerate(durable_history, start + 1):
+        timestamp = ball["serverTimestamp"]
+        if ball["seq"] != seq or ball["matchId"] != "demo" or type(timestamp) is not int or timestamp <= 0:
+            raise ValueError("Invalid durable history")
+    if not assess_reconnects(reconnects):
+        raise ValueError("Invalid reconnect records")
+    by_client = {row["clientId"]: row for row in reconnects}
+    for rec in reconnects:
+        if not first <= rec["lastApplied"] < rec["syncHead"] <= final:
+            raise ValueError("Reconnect replay overlaps a common live measurement window")
+    return {
+        (str(client), ball["seq"])
+        for client in range(1, 51)
+        for ball in durable_history
+        if client not in by_client or not by_client[client]["lastApplied"] < ball["seq"] <= by_client[client]["syncHead"]
+    }
+
+
+def assess_cadence(report: dict, deliveries: list[dict]) -> bool:
+    start, end = report["start"], report["end"]
+    if type(start) is not int or type(end) is not int or not 0 <= start < end or end - start != len(deliveries):
+        return False
+    timestamps = []
+    for sequence, delivery in enumerate(deliveries, start + 1):
+        timestamp = delivery["serverTimestamp"]
+        if delivery["matchId"] != "demo" or delivery["seq"] != sequence or type(timestamp) is not int or timestamp <= 0:
+            return False
+        timestamps.append(timestamp)
+    return timestamps[-1] - timestamps[0] >= 60_000 and all(
+        0 <= second - first <= 3000 for first, second in zip(timestamps, timestamps[1:])
+    )
 
 
 def git_revision(root: Path) -> str:
@@ -322,11 +417,152 @@ def calculate_exit(results: list[GateResult], runner_fault: bool = False) -> int
     return 0
 
 
+def prior_evidence(directory: Path | None, revision: str, target: str | None) -> dict[tuple[str, str], Path]:
+    """Collect only complete, same-revision evidence records with existing artifacts."""
+    result: dict[tuple[str, str], Path] = {}
+    if directory is None or not directory.is_dir() or revision == "uncommitted" or revision.endswith("+dirty"):
+        return result
+    for path in directory.rglob("report.json"):
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+            if report["schemaVersion"] != 1 or report["revision"] != revision:
+                continue
+            profile = report["profile"]
+            if profile not in ("local", "scale", "live") or (profile == "live" and report["target"] != target):
+                continue
+            started = datetime.fromisoformat(report["startedAt"])
+            finished = datetime.fromisoformat(report["finishedAt"])
+            if started > finished or finished > datetime.now(timezone.utc):
+                continue
+            for gate in report["gates"]:
+                if (
+                    gate["id"] not in GATES
+                    or gate["status"] != "pass"
+                    or gate["failed"] or gate["skipped"]
+                    or gate["casesObserved"] < max(1, gate["casesExpected"])
+                    or not gate["evidencePaths"]
+                    or not all((path.parent / name).is_file() for name in gate["evidencePaths"])
+                ):
+                    continue
+                result[(profile, gate["id"])] = path
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+    for path in directory.rglob("manual*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            gate = record["gate"]
+            if (record["schemaVersion"] == 1 and record["revision"] == revision and record["target"] == target
+                and gate in MANUAL_RELEASE_GATES
+                and record["status"] == "pass"
+                and all(isinstance(record[key], str) and record[key].strip()
+                        for key in ("operator", "device", "feature", "observed"))
+                and datetime.fromisoformat(record["observedAt"]) <= datetime.now(timezone.utc)
+                and record["evidencePaths"]
+                and all((path.parent / name).is_file() for name in record["evidencePaths"])):
+                result[("manual", gate)] = path
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+    return result
+
+
+def evaluate_release(args: argparse.Namespace, revision: str, target: str | None, results: list[GateResult]) -> None:
+    """Reconcile independently run local, scale, live, and manual evidence."""
+    evidence = prior_evidence(args.evidence, revision, target)
+    for result in results:
+        if result.id == "REL-1":
+            continue
+        requirements = [] if result.id in MANUAL_ONLY_GATES else ["local"]
+        if result.id in ("LOAD-1", "LOAD-2"):
+            requirements.extend(("scale", "live"))
+        if result.id == "SCALE-1":
+            requirements.append("scale")
+        if result.id == "HTTP-3":
+            requirements.append("live")
+        if result.id in MANUAL_RELEASE_GATES:
+            requirements.append("manual")
+        result.casesExpected = len(requirements)
+        matching = [evidence[(profile, result.id)] for profile in requirements if (profile, result.id) in evidence]
+        missing = [profile for profile in requirements if (profile, result.id) not in evidence]
+        result.casesObserved = len(matching)
+        result.environment = ",".join(requirements)
+        result.evidencePaths = [str(path) for path in matching]
+        result.suite = "evidence"
+        result.status = "inconclusive" if missing else "pass"
+        result.reason = "Missing same-revision evidence: " + ", ".join(missing) if missing else ""
+    release = next(result for result in results if result.id == "REL-1")
+    release.suite = "evidence"
+    review = evidence.get(("manual", "REL-1"))
+    release.casesExpected = len(results)
+    release.casesObserved = sum(result.status == "pass" for result in results) + int(review is not None)
+    release.evidencePaths = [str(review)] if review else []
+    release.status = "pass" if release.casesObserved == release.casesExpected else "inconclusive"
+    release.reason = "" if release.status == "pass" else (
+        "Missing release review record" if release.casesObserved == release.casesExpected - 1 and not review
+        else "One or more release requirements lack evidence"
+    )
+
+
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def public_get(origin: str, suffix: str, timeout: float):
+    request = Request(origin + suffix, headers={"Accept": "application/json"}, method="GET")
+    with build_opener(NoRedirects).open(request, timeout=timeout) as response:
+        if response.status != 200:
+            raise ValueError("Unexpected HTTP response status")
+        return json.loads(response.read(1_000_001))
+
+
+def run_public_smoke(args: argparse.Namespace, result_dir: Path, result: GateResult, target: str) -> None:
+    """Probe read-only routes on the authorized candidate. The local suite proves write contracts."""
+    result.suite = "public read-only smoke"
+    result.casesExpected = len(PUBLIC_SMOKE_PATHS)
+    before = time.monotonic()
+    timeout = min(args.timeout, 10)
+    observed: list[str] = []
+    cursor = 0
+    failure = False
+    try:
+        if public_get(target, "/api/health", timeout) != {"status": "ok"}:
+            raise ValueError("Unexpected health response")
+        observed.append("H01")
+        matches = public_get(target, "/api/matches", timeout)
+        demo = next((row for row in matches if isinstance(row, dict) and row.get("id") == "demo"), {})
+        cursor = demo.get("latestSeq")
+        if demo.get("status") != "live" or type(cursor) is not int or cursor < 1:
+            raise ValueError("Missing live demo cursor")
+        observed.append("H04")
+        history = public_get(target, f"/api/matches/demo/balls?since={cursor - 1}", timeout)["balls"]
+        if not history or any(row.get("matchId") != "demo" or row.get("seq") != cursor + offset
+                              or type(row.get("serverTimestamp")) is not int
+                              for offset, row in enumerate(history)):
+            raise ValueError("Missing or out-of-order committed delivery")
+        observed.append("H05")
+        board = public_get(target, "/api/matches/demo/leaderboard", timeout)
+        if not isinstance(board, list):
+            raise ValueError("Unexpected leaderboard response")
+        observed.append("H07")
+    except (URLError, OSError, ValueError, TypeError, AttributeError, KeyError):
+        failure = True
+    result.status = "fail" if failure else "pass"
+    result.casesObserved = len(observed) + int(failure)
+    result.failed = int(failure)
+    result.reason = f"{PUBLIC_SMOKE_PATHS[len(observed)]} read-only smoke failed" if failure else ""
+    result.durationMs = round((time.monotonic() - before) * 1000)
+    path = result_dir / "public-smoke.json"
+    path.write_text(json.dumps({"passed": observed, "failed": result.reason or None}, indent=2) + "\n",
+                    encoding="utf-8")
+    result.evidencePaths = [path.name]
+
+
 def run_realtime(args: argparse.Namespace, root: Path, result_dir: Path,
                  results: list[GateResult], npm: list[str], environment: dict[str, str]) -> bool:
     """Use the independent load client and recompute its attendance and reconnect verdicts."""
     selected = [result for result in results if result.id in ("LOAD-1", "LOAD-2")]
-    if not selected:
+    simulator = next((result for result in results if result.id == "SIM-1" and result.status == "pass"), None)
+    if not selected and simulator is None:
         return False
     for result in selected:
         result.suite = "realtime"
@@ -334,15 +570,18 @@ def run_realtime(args: argparse.Namespace, root: Path, result_dir: Path,
     if not (root / "tests" / "realtime" / "load.ts").is_file():
         for result in selected:
             result.reason = "Realtime harness has not been implemented"
+        if simulator:
+            simulator.status = "inconclusive"
+            simulator.reason = "Simulator cadence harness has not been implemented"
         return False
-    if args.profile == "scale" and not environment.get("BASE_URL"):
+    if args.profile == "scale" and (not environment.get("BASE_URL") or not environment.get("SCALE_PEER_URL")):
         for result in selected:
             result.status, result.reason = "blocked", "Scale profile requires an explicit verified two-node origin"
         return False
     artifact_dir = result_dir / "realtime"
     artifact_dir.mkdir()
     child_environment = {**environment, "VERIFY_REALTIME_OUT": str(artifact_dir),
-                         "VERIFICATION_RUN_ID": result_dir.name}
+                         "VERIFICATION_RUN_ID": result_dir.name, "VERIFY_CADENCE_ONLY": "0" if selected else "1"}
     if args.profile == "local" and not environment.get("BASE_URL"):
         child_environment["VERIFY_START_LOCAL"] = "1"
     else:
@@ -352,18 +591,54 @@ def run_realtime(args: argparse.Namespace, root: Path, result_dir: Path,
     log_path.write_text(output, encoding="utf-8")
     try:
         report = json.loads((artifact_dir / "report.json").read_text(encoding="utf-8"))
-        expected = {(str(client), seq) for client, seq in json.loads((artifact_dir / "expected-pairs.json").read_text(encoding="utf-8"))}
-        with (artifact_dir / "samples.csv").open(encoding="utf-8", newline="") as source:
-            samples = [
-                {"clientId": row["clientId"], "seq": int(row["seq"]),
-                 "receivedAtMs": int(row["receivedAtMs"]), "serverTimestamp": int(row["serverTimestamp"])}
-                for row in csv.DictReader(source)
-            ]
-        reconnects = json.loads((artifact_dir / "reconnects.json").read_text(encoding="utf-8"))
-        load = assess_load(expected, samples)
-        replay_passed = assess_reconnects(reconnects)
+        durable_history = json.loads((artifact_dir / "history.json").read_text(encoding="utf-8"))
         if report["runId"] != result_dir.name:
             raise ValueError("Stale load report")
+    except (OSError, KeyError, ValueError, TypeError):
+        report, durable_history = None, None
+    if simulator:
+        simulator.casesExpected += 1
+        simulator.durationMs += duration
+        simulator.suite += ",cadence"
+        simulator.evidencePaths = [*(simulator.evidencePaths or []), log_path.name]
+        if report is None or durable_history is None:
+            simulator.status, simulator.reason = "inconclusive", "Missing stored deliveries for the cadence check"
+        else:
+            try:
+                cadence_passed = assess_cadence(report, durable_history)
+            except (TypeError, ValueError, KeyError):
+                cadence_passed = False
+            simulator.casesObserved += 1
+            simulator.evidencePaths.extend(("realtime/report.json", "realtime/history.json"))
+            if not cadence_passed:
+                simulator.status, simulator.reason = "fail", "Expected 60 seconds with every stored delivery gap at most three seconds"
+                simulator.failed += 1
+    if not selected:
+        return code == 124
+    try:
+        if report is None or durable_history is None:
+            raise ValueError("Missing stored history")
+        reconnects = json.loads((artifact_dir / "reconnects.json").read_text(encoding="utf-8"))
+        expected = expected_live_matrix(report, durable_history, reconnects)
+        declared = [(str(client), seq) for client, seq in
+                    json.loads((artifact_dir / "expected-pairs.json").read_text(encoding="utf-8"))]
+        if len(expected) != len(declared) or expected != set(declared):
+            raise ValueError("Reported matrix differs from the independent reconstruction")
+        timestamps = {ball["seq"]: ball["serverTimestamp"] for ball in durable_history}
+        with (artifact_dir / "samples.csv").open(encoding="utf-8", newline="") as source:
+            samples = []
+            for row in csv.DictReader(source):
+                seq, timestamp = int(row["seq"]), int(row["serverTimestamp"])
+                if (row["runId"] != result_dir.name or row["matchId"] != "demo" or row["phase"] != "live"
+                    or timestamps.get(seq) != timestamp):
+                    raise ValueError("Live sample metadata differs from the stored delivery")
+                samples.append({"clientId": row["clientId"], "seq": seq,
+                                "receivedAtMs": int(row["receivedAtMs"]), "serverTimestamp": timestamp})
+        load = assess_load(expected, samples)
+        timestamps_in_order = [ball["serverTimestamp"] for ball in durable_history]
+        cadence = [
+            second - first for first, second in zip(timestamps_in_order, timestamps_in_order[1:])
+        ]
     except (OSError, KeyError, ValueError, TypeError):
         for result in selected:
             result.status = "inconclusive" if code == 0 else "fail"
@@ -375,8 +650,13 @@ def run_realtime(args: argparse.Namespace, root: Path, result_dir: Path,
         status = report.get("gates", {}).get(result.id)
         if result.id == "LOAD-1" and load["status"] != "pass":
             status = load["status"]
-        if result.id == "LOAD-2" and not replay_passed:
+        if result.id == "LOAD-1" and any(interval < 0 or interval > 3000 for interval in cadence):
             status = "fail"
+        if result.id == "LOAD-1" and status == "pass":
+            clock = report["latencySummary"].get("clockUncertaintyMs")
+            if (type(clock) not in (int, float) or not math.isfinite(clock) or clock < 0
+                or load["maxMs"] + clock >= 1000):
+                status = "inconclusive"
         if status not in ("pass", "fail", "inconclusive"):
             status = "inconclusive"
         result.status = status
@@ -384,11 +664,15 @@ def run_realtime(args: argparse.Namespace, root: Path, result_dir: Path,
         result.failed = int(status == "fail")
         result.durationMs = duration
         result.evidencePaths = ["realtime.log", "realtime/report.json", "realtime/samples.csv",
-                                "realtime/reconnects.json", "realtime/expected-pairs.json"]
+                                "realtime/reconnects.json", "realtime/expected-pairs.json", "realtime/history.json"]
         result.reason = "" if status == "pass" else "Attendance, reconnect or timing evidence did not meet the gate"
-        if args.profile == "scale" and status == "pass" and not environment.get("SCALE_TRANSPORT_EVIDENCE"):
-            result.status = "inconclusive"
-            result.reason = "Load test passed, but separate two-upstream transport evidence is required"
+        if args.profile == "scale" and status == "pass":
+            upstreams = report.get("upstreams", [])
+            if len(upstreams) != 2 or report.get("changedUpstreams") != 10 or sorted(
+                item.get("initialClients") for item in upstreams
+            ) != [25, 25]:
+                result.status = "inconclusive"
+                result.reason = "Load test lacks two-upstream attendance and cross-node reconnect evidence"
     return code == 124
 
 
@@ -419,17 +703,12 @@ def run_checks(args: argparse.Namespace, root: Path, result_dir: Path, results: 
     """Execute each suite once. Return whether orchestration itself failed."""
     fault = False
     by_gate = {result.id: result for result in results}
-    if args.profile in ("scale", "live"):
-        # Future profiles require their specific external proof and cannot borrow local evidence.
-        for result in results:
-            result.reason = "Profile-specific evidence binding is pending"
+    if args.profile == "live":
+        if smoke := by_gate.get("HTTP-3"):
+            run_public_smoke(args, result_dir, smoke, environment["BASE_URL"])
+            if args.fail_fast and smoke.status != "pass":
+                return False
         return run_realtime(args, root, result_dir, results, npm, environment)
-    if args.profile == "release":
-        # Release retains a distinct evidence requirement. Local and live diagnostics
-        # cannot automatically certify manual/provider/two-upstream release checks.
-        for result in results:
-            result.reason = "Release evidence aggregator has not been configured"
-        return False
     baseline = by_gate.get("BASE-1")
     if baseline:
         baseline.suite = "static,unit,runner"
@@ -478,26 +757,49 @@ def run_checks(args: argparse.Namespace, root: Path, result_dir: Path, results: 
             continue
         for suite, files in available_bindings(root, gate).items():
             bindings.setdefault(suite, {})[gate] = files
-    completed: set[str] = set()
+    priority = {"not_run": 0, "pass": 1, "inconclusive": 2, "blocked": 3, "fail": 4}
+
+    def record_status(result: GateResult, status: str, reason: str) -> None:
+        if priority[status] >= priority[result.status]:
+            result.status, result.reason = status, reason
+
     for suite, mapping in bindings.items():
+        if suite == "providers" and not configured_provider(environment, root):
+            for gate in mapping:
+                record_status(by_gate[gate], "blocked", "Real LLM mode, provider, key and model configuration is required")
+            if args.fail_fast:
+                break
+            continue
         paths = sorted({path.relative_to(root).as_posix() for files in mapping.values() for path in files})
         raw = result_dir / f"{suite}.raw.json"
         node = shutil.which("node")
-        vitest = root / "node_modules" / "vitest" / "vitest.mjs"
-        if not node or not vitest.is_file():
+        cli = root / "node_modules" / ("playwright/cli.js" if suite == "e2e" else "vitest/vitest.mjs")
+        if not node or not cli.is_file():
             for gate in mapping:
-                by_gate[gate].status = "blocked"
-                by_gate[gate].reason = "Vitest must be installed before running the test suite"
+                record_status(by_gate[gate], "blocked", "The test runner must be installed before running the suite")
+            if args.fail_fast:
+                break
             continue
-        command = [node, str(vitest), "run", "--no-file-parallelism", *paths,
-                   "--reporter=json", f"--outputFile={raw}"]
-        code, output, duration = execute(command, args.timeout, environment, root)
+        child_environment = environment
+        filters = "|".join(marker(gate) for gate in mapping) if "BASE-1" not in mapping else ""
+        if suite == "e2e":
+            # Keep request bodies and bearer headers out of verifier artifacts.
+            command = [node, str(cli), "test", *paths, "--reporter=json", "--trace=off"]
+            if filters:
+                command.extend(("--grep", filters))
+            child_environment = {**environment, "PLAYWRIGHT_JSON_OUTPUT_FILE": str(raw)}
+        else:
+            command = [node, str(cli), "run", "--no-file-parallelism", *paths,
+                       "--reporter=json", f"--outputFile={raw}"]
+            if filters:
+                command.extend(("--testNamePattern", filters))
+        code, output, duration = execute(command, args.timeout, child_environment, root)
         log = result_dir / f"{suite}.log"
         log.write_text(output, encoding="utf-8")
         entries: list[dict] = []
         malformed = False
         try:
-            entries = collect_vitest(raw)
+            entries = collect_playwright(raw) if suite == "e2e" else collect_vitest(raw)
         except (OSError, ValueError, KeyError, TypeError):
             malformed = True
         finally:
@@ -506,7 +808,6 @@ def run_checks(args: argparse.Namespace, root: Path, result_dir: Path, results: 
             fault = True
         for gate, files in mapping.items():
             result = by_gate[gate]
-            completed.add(gate)
             result.suite = ",".join(dict.fromkeys(filter(None, (result.suite, suite))))
             matching = [
                 entry for entry in entries
@@ -523,10 +824,9 @@ def run_checks(args: argparse.Namespace, root: Path, result_dir: Path, results: 
                 result.casesExpected += 1
             if malformed:
                 status, reason = "inconclusive", "Missing or malformed test report"
-            elif code != 0 and status == "pass":
+            elif code != 0:
                 status, reason = "fail", "Suite process failed"
-            if result.status != "fail" and (result.status != "inconclusive" or status == "fail"):
-                result.status, result.reason = status, reason
+            record_status(result, status, reason)
             result.casesObserved += observed
             result.failed += failed
             result.skipped += skipped
@@ -558,6 +858,11 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
         if public and not value:
             raise ValueError("Public verification requires an explicit candidate origin")
         target = validate_origin(value, public) if value else None
+        peer = os.environ.get("SCALE_PEER_URL") if args.profile == "scale" else None
+        if peer:
+            peer = validate_origin(peer, False)
+            if target == peer:
+                raise ValueError("Scale verification requires distinct loopback upstreams")
         selected = select_gates(args, root)
     except ValueError as error:
         cli.error(str(error))
@@ -566,6 +871,9 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
         print("Required npm workspace or npm executable unavailable", file=sys.stderr)
         return 2
     environment = dict(os.environ)
+    environment.pop("SCALE_PEER_URL", None)
+    if peer:
+        environment["SCALE_PEER_URL"] = peer
     if target:
         environment["BASE_URL"] = target
     revision = git_revision(root) if shutil.which("git") else "uncommitted"
@@ -574,7 +882,11 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
     result_dir.mkdir(parents=True)
     results = [GateResult(gate, args.step or first_step(gate), "", args.profile) for gate in selected]
     try:
-        fault = run_checks(args, root, result_dir, results, npm, environment)
+        if args.profile == "release":
+            evaluate_release(args, revision, target, results)
+            fault = False
+        else:
+            fault = run_checks(args, root, result_dir, results, npm, environment)
         exit_code = calculate_exit(results, fault)
     except KeyboardInterrupt:
         exit_code = 130

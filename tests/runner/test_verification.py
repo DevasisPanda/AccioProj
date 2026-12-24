@@ -119,11 +119,119 @@ class VerificationTests(unittest.TestCase):
 
     def test_reconnect_requires_ten_exact_suffixes(self):
         records = [{"clientId": index, "lastApplied": 40, "syncHead": 42,
-                    "expectedSeqs": [41, 42], "observedSeqs": [41, 42]} for index in range(10)]
+                    "expectedSeqs": [41, 42], "observedSeqs": [41, 42],
+                    "disconnectedAt": 1000, "resumedAt": 16000,
+                    "gaps": 0, "duplicates": 0, "outOfOrder": 0} for index in range(41, 51)]
         self.assertTrue(verifier.assess_reconnects(records))
         self.assertFalse(verifier.assess_reconnects(records[:9]))
+        self.assertFalse(verifier.assess_reconnects([{**records[0], "resumedAt": 15999}, *records[1:]]))
+        self.assertFalse(verifier.assess_reconnects([{**records[0], "clientId": 1}, *records[1:]]))
+        del records[0]["resumedAt"]
+        self.assertFalse(verifier.assess_reconnects(records))
+        records[0]["resumedAt"] = 16000
         records[5]["observedSeqs"] = [42]
         self.assertFalse(verifier.assess_reconnects(records))
+
+    def test_load_window_reconstruction_excludes_only_the_exact_replay_suffix(self):
+        report = {"start": 0, "firstEnd": 30, "finalStart": 38, "end": 48}
+        deliveries = [{"seq": seq, "matchId": "demo", "serverTimestamp": 1000 + 2000 * seq}
+                      for seq in range(1, 49)]
+        reconnects = [{"clientId": client, "lastApplied": 30, "syncHead": 38, "disconnectedAt": 1000,
+                       "resumedAt": 16000, "expectedSeqs": list(range(31, 39)), "observedSeqs": list(range(31, 39)),
+                       "gaps": 0, "duplicates": 0, "outOfOrder": 0} for client in range(41, 51)]
+        expected = verifier.expected_live_matrix(report, deliveries, reconnects)
+        self.assertEqual(2320, len(expected))
+        self.assertIn(("40", 38), expected)
+        self.assertNotIn(("41", 38), expected)
+        self.assertIn(("41", 39), expected)
+        with self.assertRaises(ValueError):
+            verifier.expected_live_matrix({**report, "firstEnd": 29}, deliveries, reconnects)
+        with self.assertRaises(ValueError):
+            verifier.expected_live_matrix(report, deliveries[1:], reconnects)
+
+    def test_cadence_requires_sixty_seconds_with_each_delivery_gap_bounded(self):
+        report = {"start": 30, "end": 61}
+        balls = [{"matchId": "demo", "seq": seq, "serverTimestamp": 2000 * seq} for seq in range(31, 62)]
+        self.assertTrue(verifier.assess_cadence(report, balls))
+        self.assertFalse(verifier.assess_cadence({"start": 30, "end": 60}, balls[:-1]))
+        balls[5]["serverTimestamp"] += 1001
+        self.assertFalse(verifier.assess_cadence(report, balls))
+        balls[5]["serverTimestamp"] -= 1001
+        balls[5]["seq"] += 1
+        self.assertFalse(verifier.assess_cadence(report, balls))
+
+    def test_release_evidence_rejects_stale_revision_and_local_cannot_certify_live(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "test.log").write_text("sanitized result", encoding="utf-8")
+            report = {
+                "schemaVersion": 1, "revision": "candidate-revision", "profile": "local",
+                "target": "http://localhost:3000", "startedAt": verifier.now(), "finishedAt": verifier.now(),
+                "gates": [{"id": "LOAD-1", "status": "pass", "failed": 0, "skipped": 0,
+                           "casesExpected": 1, "casesObserved": 1, "evidencePaths": ["test.log"]}],
+            }
+            output = path / "report.json"
+            output.write_text(json.dumps(report), encoding="utf-8")
+            accepted = verifier.prior_evidence(path, "candidate-revision", "https://candidate.example")
+            self.assertIn(("local", "LOAD-1"), accepted)
+            self.assertNotIn(("live", "LOAD-1"), accepted)
+            self.assertEqual({}, verifier.prior_evidence(path, "different-revision", "https://candidate.example"))
+            self.assertEqual({}, verifier.prior_evidence(path, "candidate-revision+dirty", "https://candidate.example"))
+            report["profile"] = "live"
+            output.write_text(json.dumps(report), encoding="utf-8")
+            self.assertEqual({}, verifier.prior_evidence(path, "candidate-revision", "https://candidate.example"))
+
+    def test_playwright_report_counts_actual_results_and_disallows_flaky(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "playwright.json"
+            path.write_text(json.dumps({"suites": [{"title": "UI", "specs": [
+                {"title": "UI-1 page", "file": "ui.spec.ts", "tests": [
+                    {"status": "expected", "results": [{"status": "passed"}]},
+                    {"status": "flaky", "results": [{"status": "failed"}, {"status": "passed"}]},
+                    {"status": "skipped", "results": []},
+                ]}
+            ]}]}), encoding="utf-8")
+            results = verifier.collect_playwright(path)
+            self.assertEqual(["passed", "failed", "pending"], [entry["status"] for entry in results])
+
+    def test_scale_and_public_smoke_evidence_are_required_for_release(self):
+        args = verifier.parser().parse_args(["--profile", "release"])
+        results = [verifier.GateResult(gate, "09", "", "release") for gate in ("HTTP-3", "SCALE-1", "REL-1")]
+        local = {("local", gate): Path(f"{gate}.json") for gate in ("HTTP-3", "SCALE-1")}
+        with patch.object(verifier, "prior_evidence", return_value=local):
+            verifier.evaluate_release(args, "test-revision", "https://candidate.example", results)
+        self.assertEqual(["inconclusive"] * 3, [result.status for result in results])
+        automated = {
+            **local, ("live", "HTTP-3"): Path("live.json"), ("scale", "SCALE-1"): Path("scale.json"),
+        }
+        with patch.object(verifier, "prior_evidence", return_value=automated):
+            verifier.evaluate_release(args, "test-revision", "https://candidate.example", results)
+        self.assertEqual(["pass", "pass", "inconclusive"], [result.status for result in results])
+        with patch.object(verifier, "prior_evidence", return_value={**automated, ("manual", "REL-1"): Path("manual-review.json")}):
+            verifier.evaluate_release(args, "test-revision", "https://candidate.example", results)
+        self.assertEqual(["pass"] * 3, [result.status for result in results])
+
+    def test_public_smoke_checks_only_authorized_read_routes(self):
+        args = verifier.parser().parse_args(["--profile", "live"])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            result = verifier.GateResult("HTTP-3", "09", "", "live")
+            with patch.object(verifier, "public_get", side_effect=[
+                {"status": "ok"}, [{"id": "demo", "status": "live", "latestSeq": 4}],
+                {"balls": [{"seq": 4, "matchId": "demo", "serverTimestamp": 1000}]}, [],
+            ]) as get:
+                verifier.run_public_smoke(args, path, result, "https://candidate.example")
+            self.assertEqual("pass", result.status)
+            self.assertEqual(4, result.casesObserved)
+            self.assertEqual(["/api/health", "/api/matches", "/api/matches/demo/balls?since=3",
+                              "/api/matches/demo/leaderboard"], [call.args[1] for call in get.call_args_list])
+            with patch.object(verifier, "public_get", side_effect=[
+                {"status": "ok"}, [{"id": "demo", "status": "live", "latestSeq": 4}],
+                {"balls": [{"seq": 5, "matchId": "demo", "serverTimestamp": 1000}]},
+            ]):
+                verifier.run_public_smoke(args, path, result, "https://candidate.example")
+            self.assertEqual("fail", result.status)
+            self.assertIn("H05", result.reason)
 
 
 if __name__ == "__main__":
