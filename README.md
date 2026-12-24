@@ -2,7 +2,7 @@
 
 Krikbuzz Live is a mobile cricket match centre where fans can follow a continuously simulated match, recover missed deliveries, predict the next over, talk to other fans and ask questions grounded in the scorebook.
 
-The [implementation evidence](docs/evidence/local.md) records local results. The [verification matrix](tests/README.md) describes the full acceptance criteria.
+See the [release review and prioritized fixes](docs/evidence/release-review.md) and the [AI key setup and usage guide](docs/ai-setup.md). The [implementation evidence](docs/evidence/local.md) records earlier local results. The [verification matrix](tests/README.md) describes the full acceptance criteria.
 
 ## Run locally
 
