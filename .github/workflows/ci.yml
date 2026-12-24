@@ -1,0 +1,70 @@
+name: Check Krikbuzz Live
+on:
+  push:
+  pull_request:
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: krikbuzz
+          POSTGRES_PASSWORD: ci-local-store-password
+          POSTGRES_DB: krikbuzz
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U krikbuzz"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      NODE_ENV: development
+      DATABASE_URL: postgresql://krikbuzz:ci-local-store-password@localhost:5432/krikbuzz
+      TEST_DATABASE_URL: postgresql://krikbuzz:ci-local-store-password@localhost:5432/krikbuzz_test
+      REDIS_URL: redis://localhost:6379
+      PUBLIC_ORIGIN: http://localhost:3000
+      ADMIN_EMAIL: admin@example.test
+      ADMIN_PASSWORD: ci-local-admin-password
+      LLM_MODE: degraded
+      BROWSER_CHANNEL: chromium
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Prepare isolated stores and signing key
+        run: |
+          PGPASSWORD=ci-local-store-password psql -h localhost -U krikbuzz -d krikbuzz -c 'CREATE DATABASE krikbuzz_test'
+          echo "JWT_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run test:runner
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - name: Browser and realtime integration
+        run: |
+          npm run dev > server.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://localhost:3000/api/health; then break; fi
+            sleep 1
+          done
+          npm run test:e2e
+          BASE_URL=http://localhost:3000 npm run test:realtime
