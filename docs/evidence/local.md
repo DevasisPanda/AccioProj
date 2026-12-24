@@ -10,7 +10,7 @@ The project uses Node 22 and Python 3.11. PostgreSQL 16 and Redis 7 ran in Docke
 | --- | --- |
 | `npm run build` | Static browser bundle, manifest and service worker built successfully. |
 | `npm run check` | Strict TypeScript and ESLint passed. |
-| `npm test` | 30 unit, 12 PostgreSQL integration and 16 black-box API and socket contract tests passed. |
+| `npm test` | On revision `e5c6c26`, 30 unit, 13 PostgreSQL integration and 16 black-box API and socket contract tests passed. |
 | `npm run test:runner` | 20 Python verification runner tests passed. |
 | `npm run test:e2e` | Six Chrome tests passed. Coverage includes mobile and desktop layouts, keyboard controls, authentication, prediction, chat, grounded Ask, forced reconnect and closed-tab offline recovery. |
 | `docker compose --profile scale up -d --build` | Fresh image build passed. Both API containers reported healthy. |
@@ -27,6 +27,7 @@ Each run used 50 sockets, 30 live deliveries before the disconnect stage, ten cl
 | Two native servers with shared PostgreSQL and Redis | `2dcfdd75-034b-4c1d-95f8-b2094c9fcc8a` | 2,280/2,280 | 826 ms | 828 ms | 2,796 ms | 10/10, all moved upstream |
 | Host verification after service recovery | `56f4e3e6-5ecc-4b5e-9a58-9da458b37345` | 2,280/2,280 | 258 ms | 261 ms | 2,193 ms | 10/10 |
 | Compose single and load-balanced proxy origins, 25 initial sockets at each | `20261224T051225-22a47e1d` | 2,280/2,280 | 190 ms | 197 ms | 2,105 ms | 10/10, all moved proxy origin |
+| Final Compose proxy run on clean revision `e5c6c26` | `20261224T051844-c9acede1` | 2,280/2,280 | 479 ms | 488 ms | 2,076 ms | 10/10, all moved proxy origin |
 
 Raw local reports live in `artifacts/realtime/<run ID>/` and `artifacts/verification/<run ID>/realtime/`. They contain timing and delivery IDs. The Compose verifier recomputed sample coverage, canonical ball timestamps and reconnect history from the artifacts. The first contract run found an untyped PostgreSQL `CASE` expression during prediction settlement. Casting the point values to integers restored the transaction. The earlier interrupted load attempt remains in the artifacts with its failure status.
 
