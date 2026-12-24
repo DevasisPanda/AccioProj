@@ -26,6 +26,18 @@ The original selector matched the delivery filter as well as deliveries, which m
 
 The browser store now applies late commentary through the same synchronous feed update used for deliveries. This keeps the feed reference consistent while frames arrive close together. Cached score freshness comes from the latest delivery timestamp. Opening older deliveries retains the expanded feed window when new deliveries arrive.
 
+## Wicket alerts and voice
+
+The production build and `python verification.py --step 08 --timeout 180` passed all six local gates. The local report lives in `artifacts/verification/20261224T154949-2bb09d1c/`. Eleven Chromium tests ran in the two browser suites. The unsupported-browser case covers both enhancements.
+
+| Capability | Checks and observations |
+| --- | --- |
+| Wicket alerts | A test fan declined notifications. The browser then simulated permission and a subscription using a reserved test endpoint. A 503 response triggered removal of the provisional subscription. A retry reached the actual local API and explicit unsubscribe removed the active endpoint. |
+| Service worker | Chromium delivered three developer-injected push events to the installed production worker on the test origin. The first two shared a committed delivery ID. The browser kept the first text and displayed the next delivery separately. The test read the notifications through the browser's service worker registration, then closed both. |
+| Voice | Browser speech doubles supplied a transcript and simulated permission denial. The test edited text before sending, ignored results after cancellation and tab switching, verified HTTP payloads, and checked that only the selected answer enters readback. A draft remained editable on denial and typing worked with both speech APIs unavailable. |
+
+The release verifier requires both automated checks and manual device evidence for BONUS-2 and BONUS-3. The runner suite tests both missing-evidence orders.
+
 ## Evidence still needed
 
 Real wicket push delivery requires an opted-in browser with a reachable push service. Native speech input and readback need a supported device with access to its microphone and speech service. A manual screen-reader session and public browser smoke check remain unverified.

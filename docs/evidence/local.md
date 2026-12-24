@@ -11,8 +11,8 @@ The project uses Node 22 and Python 3.11. PostgreSQL 16 and Redis 7 ran in Docke
 | `npm run build` | Static browser bundle, manifest and service worker built successfully. |
 | `npm run check` | Strict TypeScript and ESLint passed. |
 | `npm test` | On revision `e5c6c26`, 30 unit, 13 PostgreSQL integration and 16 black-box API and socket contract tests passed. |
-| `npm run test:runner` | 20 Python verification runner tests passed. |
-| `npm run test:e2e` | Six Chrome tests passed. Coverage includes mobile and desktop layouts, keyboard controls, authentication, prediction, chat, grounded Ask, forced reconnect and closed-tab offline recovery. |
+| `npm run test:runner` | 21 Python verification runner tests passed. |
+| `npm run test:e2e` | Eleven Chrome tests passed across the browser runs. Coverage includes mobile and desktop layouts, keyboard controls, authentication, prediction, chat, grounded Ask, forced reconnect, closed-tab offline recovery, synthetic push delivery and speech permission handling. |
 | `docker compose --profile scale up -d --build` | Fresh image build passed. Both API containers reported healthy. |
 | `docker compose --profile scale up -d --no-build proxy proxy-scale` | Proxies came up on loopback ports 8080 and 8081. |
 | `npm run test:providers` | AI-4 requires a configured real provider. Local execution uses degraded mode. |

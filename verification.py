@@ -51,7 +51,7 @@ BASE_FILES = ("tests/unit/contracts.test.ts", "tests/unit/config.test.ts")
 SECRET_ENV = re.compile(r"SECRET|PASSWORD|TOKEN|API_KEY|DATABASE_URL|REDIS_URL|PRIVATE_KEY", re.I)
 PUBLIC_SMOKE_PATHS = ("H01", "H04", "H05", "H07")
 MANUAL_RELEASE_GATES = {"UI-1", "BONUS-1", "BONUS-2", "BONUS-3", "RUN-1", "REL-1"}
-MANUAL_ONLY_GATES = {"BONUS-2", "BONUS-3", "RUN-1"}
+MANUAL_ONLY_GATES = {"RUN-1"}
 
 
 @dataclass

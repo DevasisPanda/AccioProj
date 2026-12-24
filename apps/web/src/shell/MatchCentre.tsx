@@ -122,7 +122,7 @@ export function MatchCentre() {
               <ChatPanel matchId={matchId} messages={store.messages} writable={writable} session={session} onAuth={() => setAuth(true)} acceptMessage={store.acceptMessage} />
             </div>
             <div id="panel-ask" role="tabpanel" aria-labelledby="tab-ask" hidden={activeTab !== "ask"}>
-              <AskPanel matchId={matchId} online={writable} />
+              <AskPanel matchId={matchId} online={writable} visible={activeTab === "ask" && !auth} />
             </div>
           </aside>
         </div>

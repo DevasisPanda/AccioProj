@@ -62,6 +62,12 @@ Tests that pause time, insert fixtures, inject failures, inspect rows or stop pr
 | RUN-1 | Clean boot, seed rerun, health, restart, scale profile, worker recovery, CI and verifier self-test | Documented commands reproducible without hidden local state. Failure returns nonzero, secrets absent from output. |
 | REL-1 | Repeat all required gates on one revision and live smoke/load on its deployment. Inspect evidence and walkthrough. | No skipped mandatory checks. Public target, revision, observations, measured bounds and limitations recorded. |
 
+## Browser capability checks
+
+Run `npm run build` and `python verification.py --step 08 --timeout 180` with the test stores available. The [capability suite](e2e/capabilities.spec.ts) supplies speech callbacks, a reserved subscription and local Chrome push events. The service worker, notification registration, signup and Ask use the built application. BONUS-2 and BONUS-3 each require a second, manual device record for release.
+
+For an opted-in device on the candidate origin, subscribe as a fan. Observe a new wicket, check the displayed teams and score against the same sequence, and open the notification. Disconnect and replay the wicket, confirm that no second notification arrives, then disable alerts. For speech, dictate a cricket question, edit the transcript and submit. Compare the spoken answer with the displayed answer. Deny permission and repeat the question using the keyboard. Record the browser, device, revision, time, outcome and sanitized evidence for each feature.
+
 ## 50-client protocol
 
 1. **Preflight.** Record candidate revision, origin, profile, UTC start time, region and host clock uncertainty. Verify H01, H04 demo, cadence and original serverTimestamp. Prefer synchronized hosts. If uncertainty could change a verdict, mark the timing result inconclusive. Never correct samples by subtracting an arbitrary offset.

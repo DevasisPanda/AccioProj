@@ -51,8 +51,8 @@ States are `planned`, `claimed`, `review`, `passed` and `blocked`. Record the as
 | 08F | 08D | Chat UI · apps/web/src/features/chat | Approved stream, notices and cooldown | UI-2 | review |
 | 08G | 08A,08B | Ask UI · apps/web/src/features/ask | Suggestions, answers, refusal and retry | UI-2 | review |
 | 08H | 08C | Offline · apps/web/src/sw.ts | Manifest, shell cache and saved public score | BONUS-1 | passed |
-| 08I | 08D,08H | Push · apps/server/src/push | Subscribe, worker delivery and notification lifecycle | BONUS-2 | blocked |
-| 08J | 08G | Voice · apps/web/src/capabilities/voice.ts | Editable transcript and optional readback | BONUS-3 | blocked |
+| 08I | 08D,08H | Push · apps/web/src/features/push.tsx, apps/worker/src/jobs/push.ts | Subscribe, worker delivery and notification lifecycle | BONUS-2 | review |
+| 08J | 08G | Voice · apps/web/src/features/ask.tsx | Editable transcript and optional readback | BONUS-3 | review |
 | 08K | 08E,08F,08G,08H,08I,08J | Browser QA · tests/e2e | Integrated keyboard, accessibility and recovery checks | UI-1,UI-2,UI-3 | review |
 | 09A | - | Contract QA · tests/contract | Independent H01–H10, W01 and X01–X05 calls | HTTP-3 | passed |
 | 09B | - | Operations · infra | Clean install, CI and candidate deployment runbook | RUN-1 | review |

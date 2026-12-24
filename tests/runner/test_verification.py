@@ -194,6 +194,23 @@ class VerificationTests(unittest.TestCase):
             results = verifier.collect_playwright(path)
             self.assertEqual(["passed", "failed", "pending"], [entry["status"] for entry in results])
 
+    def test_voice_and_push_require_browser_checks_and_device_review(self):
+        args = verifier.parser().parse_args(["--profile", "release"])
+        gates = ("BONUS-2", "BONUS-3")
+        results = [verifier.GateResult(gate, "09" if gate == "REL-1" else "08", "evidence", "release")
+                   for gate in (*gates, "REL-1")]
+        for profile, missing in (("local", "manual"), ("manual", "local")):
+            reports = {(profile, gate): Path(f"{gate}.json") for gate in gates}
+            with patch.object(verifier, "prior_evidence", return_value=reports):
+                verifier.evaluate_release(args, "test-revision", "https://candidate.example", results)
+            for gate in results[:2]:
+                self.assertEqual("inconclusive", gate.status)
+                self.assertIn(missing, gate.reason)
+        complete = {(profile, gate): Path(f"{gate}.json") for profile in ("local", "manual") for gate in gates}
+        with patch.object(verifier, "prior_evidence", return_value=complete):
+            verifier.evaluate_release(args, "test-revision", "https://candidate.example", results)
+        self.assertEqual(["pass", "pass", "inconclusive"], [gate.status for gate in results])
+
     def test_scale_and_public_smoke_evidence_are_required_for_release(self):
         args = verifier.parser().parse_args(["--profile", "release"])
         results = [verifier.GateResult(gate, "09", "", "release") for gate in ("HTTP-3", "SCALE-1", "REL-1")]
