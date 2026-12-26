@@ -38,6 +38,15 @@ describe('AI-4 configured model operations', () => {
     } finally { trace.mockRestore(); }
   }, 10000);
 
+  it('rejects contextual abuse via the real configured provider without exposing raw text', async () => {
+    const trace = vi.spyOn(console, 'info');
+    try {
+      const result = await moderate('Honestly nobody wants you here, leave forever loser.', config);
+      expect(result?.allowed).toBe(false);
+      expect(trace).toHaveBeenCalledWith('llm_validated', { operation: 'moderate' });
+    } finally { trace.mockRestore(); }
+  }, 10000);
+
   it('returns an actual validated commentary selection', async () => {
     const result = await commentBall({
       strikerName: 'A', nonStrikerName: 'B', bowlerName: 'Z', runsOffBat: 4,
