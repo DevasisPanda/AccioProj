@@ -1,13 +1,21 @@
 import {
-  BallsResponseSchema, ChatHistoryResponseSchema, LeaderboardResponseSchema, MatchesResponseSchema,
-  MatchEventSchema, SummariesResponseSchema,
+  BallsPageResponseSchema, BallsResponseSchema, ChatHistoryResponseSchema, LeaderboardResponseSchema,
+  MatchesResponseSchema, MatchEventSchema, SummariesResponseSchema,
   type Ball, type Leader, type Match, type Message, type Summary,
 } from "@krikbuzz/contracts";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { request } from "./http.js";
+import { ApiError, errorText, request } from "./http.js";
 import { readSaved, savePublic } from "./offlineStore.js";
 
 export type Connection = "loading" | "reconnecting" | "syncing" | "live" | "offline" | "error";
+export type PanelStatus = "idle" | "loading" | "loaded" | "stale" | "retrying" | "error";
+export interface PanelState {
+  status: PanelStatus;
+  error: string;
+  lastLoadedAt: number | null;
+}
+
+const initialPanel: PanelState = { status: "idle", error: "", lastLoadedAt: null };
 const bySeq = (a: Ball, b: Ball) => a.seq - b.seq;
 
 export function mergeBalls(existing: Ball[], incoming: Ball[]): Ball[] {
@@ -27,7 +35,7 @@ export function mergeMessages(existing: Message[], incoming: Message[]): Message
 function mergeSummaries(previous: Summary[], incoming: Summary[]): Summary[] {
   return [...new Map([...previous, ...incoming].map((summary) => [
     `${summary.matchCycle}/${summary.innings}`, summary,
-  ])).values()].sort((a, b) => a.throughSeq - b.throughSeq).slice(-8);
+  ])).values()].sort((a, b) => a.throughSeq - b.throughSeq).slice(-16);
 }
 
 export function useMatch(matchId: string) {
@@ -36,6 +44,9 @@ export function useMatch(matchId: string) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [leaders, setLeaders] = useState<Leader[]>([]);
   const [summaries, setSummaries] = useState<Summary[]>([]);
+  const [leadersState, setLeadersState] = useState<PanelState>(initialPanel);
+  const [messagesState, setMessagesState] = useState<PanelState>(initialPanel);
+  const [summariesState, setSummariesState] = useState<PanelState>(initialPanel);
   const [connection, setConnection] = useState<Connection>("loading");
   const [error, setError] = useState("");
   const [updatedAt, setUpdatedAt] = useState<number | null>(null);
@@ -45,14 +56,36 @@ export function useMatch(matchId: string) {
   const [boardRevision, setBoardRevision] = useState(0);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState("");
+  const [hasMoreOlder, setHasMoreOlder] = useState(true);
+
   const matchRef = useRef<Match | null>(null);
   const feedRef = useRef<Ball[]>([]);
+  const leadersStateRef = useRef<PanelState>(initialPanel);
+  const messagesStateRef = useRef<PanelState>(initialPanel);
+  const summariesStateRef = useRef<PanelState>(initialPanel);
+  const fetchedPrevCyclesRef = useRef<Set<number>>(new Set());
   const retryRef = useRef<() => void>(() => undefined);
   const activeId = useRef(matchId);
   activeId.current = matchId;
   const refreshRef = useRef<() => void>(() => undefined);
+  const retryLeadersRef = useRef<() => void>(() => undefined);
+  const retryMessagesRef = useRef<() => void>(() => undefined);
+  const retrySummariesRef = useRef<() => void>(() => undefined);
+  const loadPreviousSummariesRef = useRef<(cycle: number) => Promise<void>>(async () => undefined);
+  const olderAbortRef = useRef<AbortController | null>(null);
+  const olderBusyRef = useRef(false);
+
   const acceptMessage = useCallback((message: Message) => {
-    if (message.matchId === activeId.current) setMessages((current) => mergeMessages(current, [message]));
+    if (message.matchId === activeId.current) {
+      setMessages((current) => mergeMessages(current, [message]));
+      setMessagesState((current) => {
+        const next: PanelState = current.status === "error"
+          ? { status: "stale", error: current.error, lastLoadedAt: Date.now() }
+          : { status: "loaded", error: "", lastLoadedAt: Date.now() };
+        messagesStateRef.current = next;
+        return next;
+      });
+    }
   }, []);
 
   useEffect(() => {
@@ -71,17 +104,37 @@ export function useMatch(matchId: string) {
     const base = `/api/matches/${encodeURIComponent(matchId)}`;
     const options = { signal: abort.signal };
 
+    olderAbortRef.current?.abort();
+    olderAbortRef.current = null;
+    olderBusyRef.current = false;
+    fetchedPrevCyclesRef.current = new Set();
+
     matchRef.current = null;
     feedRef.current = [];
+    leadersStateRef.current = initialPanel;
+    messagesStateRef.current = initialPanel;
+    summariesStateRef.current = initialPanel;
+
     setMatch(null); setFeed([]); setMessages([]); setLeaders([]); setSummaries([]);
+    setLeadersState(initialPanel); setMessagesState(initialPanel); setSummariesState(initialPanel);
     setConnection("loading"); setError(""); setAnnouncement(""); setWicket("");
-    setUpdatedAt(null); setOlderError("");
+    setUpdatedAt(null); setOlderError(""); setLoadingOlder(false); setHasMoreOlder(true);
+
+    function setPanel(
+      ref: { current: PanelState },
+      setter: (next: PanelState) => void,
+      next: PanelState,
+    ) {
+      ref.current = next;
+      setter(next);
+    }
 
     function applyFeed(incoming: Ball[], replace = false) {
       const patched = incoming.map((ball) => ({ ...ball, commentary: patchMap.get(ball.seq) ?? ball.commentary }));
       const prior = replace ? [] : feedRef.current;
       feedRef.current = mergeBalls(prior, patched).slice(-Math.max(600, prior.length));
       setFeed(feedRef.current);
+      if (feedRef.current[0]?.seq === 1) setHasMoreOlder(false);
     }
 
     function applyMatch(next: Match, freshness = next.recentBalls.at(-1)?.serverTimestamp ?? Date.now(), cache = true) {
@@ -95,38 +148,133 @@ export function useMatch(matchId: string) {
       return all.find((entry) => entry.id === matchId) ?? null;
     }
 
-    async function refreshSide() {
+    async function loadLeaders() {
       const scope = matchRef.current;
       if (!scope || !active) return;
       const cycle = scope.matchCycle;
       const generation = ++boardGeneration;
       const revision = boardThrough;
-      const previousSync = syncedAt;
-      const jobs = [
-        request(base + "/leaderboard", LeaderboardResponseSchema, options).then((board) => {
-          if (active && generation === boardGeneration && boardThrough === revision && matchRef.current?.matchCycle === cycle) {
-            setLeaders(board); setBoardRevision((value) => value + 1);
-          }
-        }),
-        request(base + "/chat?limit=50", ChatHistoryResponseSchema, options).then(({ messages: incoming }) => {
-          if (active) setMessages((current) => mergeMessages(current, incoming));
-        }),
-        request(base + "/summaries?cycle=" + cycle, SummariesResponseSchema, options).then(({ summaries: incoming }) => {
-          if (active) setSummaries((current) => mergeSummaries(current, incoming));
-        }),
-        getSnapshot().then((snapshot) => {
-          if (!snapshot || !active || previousSync !== syncedAt) return;
-          const current = matchRef.current;
-          if (!current) return;
-          const arrived = snapshot.recentBalls.filter((ball) => ball.seq <= current.latestSeq);
-          applyFeed(arrived);
-          const recentBalls = mergeBalls(current.recentBalls, arrived).slice(-24);
-          if (recentBalls.at(-1)?.seq === current.latestSeq) applyMatch({ ...current, recentBalls });
-        }),
-      ];
-      await Promise.allSettled(jobs);
+      const prev = leadersStateRef.current;
+      setPanel(leadersStateRef, setLeadersState, {
+        ...prev,
+        status: prev.lastLoadedAt ? (prev.status === "stale" ? "retrying" : prev.status) : prev.status === "error" ? "retrying" : "loading",
+        error: "",
+      });
+      try {
+        const board = await request(base + "/leaderboard", LeaderboardResponseSchema, options);
+        if (!active) return;
+        if (generation === boardGeneration && boardThrough === revision && matchRef.current?.matchCycle === cycle) {
+          setLeaders(board);
+          setBoardRevision((value) => value + 1);
+        }
+        setPanel(leadersStateRef, setLeadersState, { status: "loaded", error: "", lastLoadedAt: Date.now() });
+      } catch (failure) {
+        if (!active || abort.signal.aborted) return;
+        const message = errorText(failure);
+        setPanel(leadersStateRef, setLeadersState, {
+          status: leadersStateRef.current.lastLoadedAt ? "stale" : "error",
+          error: message,
+          lastLoadedAt: leadersStateRef.current.lastLoadedAt,
+        });
+      }
     }
+
+    async function loadMessages() {
+      if (!active) return;
+      const prev = messagesStateRef.current;
+      setPanel(messagesStateRef, setMessagesState, {
+        ...prev,
+        status: prev.lastLoadedAt ? (prev.status === "stale" ? "retrying" : prev.status) : prev.status === "error" ? "retrying" : "loading",
+        error: "",
+      });
+      try {
+        const { messages: incoming } = await request(base + "/chat?limit=50", ChatHistoryResponseSchema, options);
+        if (!active) return;
+        setMessages((current) => mergeMessages(current, incoming));
+        setPanel(messagesStateRef, setMessagesState, { status: "loaded", error: "", lastLoadedAt: Date.now() });
+      } catch (failure) {
+        if (!active || abort.signal.aborted) return;
+        const message = errorText(failure);
+        setPanel(messagesStateRef, setMessagesState, {
+          status: messagesStateRef.current.lastLoadedAt ? "stale" : "error",
+          error: message,
+          lastLoadedAt: messagesStateRef.current.lastLoadedAt,
+        });
+      }
+    }
+
+    async function loadPreviousSummaries(cycle: number) {
+      if (!active || cycle < 1 || fetchedPrevCyclesRef.current.has(cycle)) return;
+      fetchedPrevCyclesRef.current.add(cycle);
+      try {
+        const { summaries: incoming } = await request(base + "/summaries?cycle=" + cycle, SummariesResponseSchema, options);
+        if (active && incoming.length) {
+          setSummaries((current) => mergeSummaries(current, incoming));
+        }
+      } catch {
+        // Prior cycle recap lookup is best-effort and must not disrupt the live view.
+        fetchedPrevCyclesRef.current.delete(cycle);
+      }
+    }
+
+    async function loadSummaries() {
+      const scope = matchRef.current;
+      if (!scope || !active) return;
+      const cycle = scope.matchCycle;
+      const prev = summariesStateRef.current;
+      setPanel(summariesStateRef, setSummariesState, {
+        ...prev,
+        status: prev.lastLoadedAt ? (prev.status === "stale" ? "retrying" : prev.status) : prev.status === "error" ? "retrying" : "loading",
+        error: "",
+      });
+      try {
+        const { summaries: incoming } = await request(base + "/summaries?cycle=" + cycle, SummariesResponseSchema, options);
+        if (!active) return;
+        setSummaries((current) => mergeSummaries(current, incoming));
+        setPanel(summariesStateRef, setSummariesState, { status: "loaded", error: "", lastLoadedAt: Date.now() });
+        if (cycle > 1) void loadPreviousSummaries(cycle - 1);
+      } catch (failure) {
+        if (!active || abort.signal.aborted) return;
+        const message = errorText(failure);
+        setPanel(summariesStateRef, setSummariesState, {
+          status: summariesStateRef.current.lastLoadedAt ? "stale" : "error",
+          error: message,
+          lastLoadedAt: summariesStateRef.current.lastLoadedAt,
+        });
+      }
+    }
+
+    async function refreshSnapshotSlice() {
+      const previousSync = syncedAt;
+      try {
+        const snapshot = await getSnapshot();
+        if (!snapshot || !active || previousSync !== syncedAt) return;
+        const current = matchRef.current;
+        if (!current) return;
+        const arrived = snapshot.recentBalls.filter((ball) => ball.seq <= current.latestSeq);
+        applyFeed(arrived);
+        const recentBalls = mergeBalls(current.recentBalls, arrived).slice(-24);
+        if (recentBalls.at(-1)?.seq === current.latestSeq) applyMatch({ ...current, recentBalls });
+      } catch {
+        // Snapshot fill is supplementary on synced; socket remains authoritative.
+      }
+    }
+
+    async function refreshSide() {
+      if (!matchRef.current || !active) return;
+      await Promise.allSettled([
+        loadLeaders(),
+        loadMessages(),
+        loadSummaries(),
+        refreshSnapshotSlice(),
+      ]);
+    }
+
     refreshRef.current = () => void refreshSide();
+    retryLeadersRef.current = () => void loadLeaders();
+    retryMessagesRef.current = () => void loadMessages();
+    retrySummariesRef.current = () => void loadSummaries();
+    loadPreviousSummariesRef.current = loadPreviousSummaries;
 
     function schedule() {
       if (!active || retryTimer) return;
@@ -154,6 +302,7 @@ export function useMatch(matchId: string) {
           if (!snapshot) { setError("This match could not be found."); setConnection("error"); return; }
           applyFeed(snapshot.recentBalls, true);
           applyMatch(snapshot);
+          setHasMoreOlder((snapshot.recentBalls[0]?.seq ?? 1) > 1);
         }
         if (!active) return;
         const current = matchRef.current!;
@@ -176,7 +325,10 @@ export function useMatch(matchId: string) {
             if (event.seq <= state.latestSeq) return;
             if (event.seq !== state.latestSeq + 1) { ws.close(); return; }
             const changedCycle = event.ball.matchCycle !== state.matchCycle;
-            if (changedCycle) { boardThrough = -1; boardGeneration++; setLeaders([]); }
+            if (changedCycle) {
+              boardThrough = -1; boardGeneration++; setLeaders([]);
+              void loadPreviousSummaries(state.matchCycle);
+            }
             applyFeed([event.ball]);
             const latest = feedRef.current.filter((ball) => ball.seq <= event.seq).slice(-24);
             applyMatch({ ...state, latestSeq: event.seq, matchCycle: event.ball.matchCycle,
@@ -205,7 +357,9 @@ export function useMatch(matchId: string) {
           } else if (event.type === "leaderboard") {
             if (state.matchCycle === event.matchCycle && event.throughSeq >= boardThrough) {
               boardThrough = event.throughSeq; boardGeneration++;
-              setLeaders(event.leaderboard); setBoardRevision((value) => value + 1);
+              setLeaders(event.leaderboard);
+              setPanel(leadersStateRef, setLeadersState, { status: "loaded", error: "", lastLoadedAt: Date.now() });
+              setBoardRevision((value) => value + 1);
             }
           } else if (event.type === "innings_summary") {
             setSummaries((previous) => mergeSummaries(previous, [event.summary]));
@@ -229,6 +383,7 @@ export function useMatch(matchId: string) {
               if (!fresh) { setConnection("error"); setError("This match is unavailable."); return; }
               if (fresh.latestSeq < (matchRef.current?.latestSeq ?? 0)) {
                 applyFeed(fresh.recentBalls, true); applyMatch(fresh);
+                setHasMoreOlder((fresh.recentBalls[0]?.seq ?? 1) > 1);
               }
             } catch { /* retry below */ }
           } else if (event.code === 1008) {
@@ -256,30 +411,82 @@ export function useMatch(matchId: string) {
     window.addEventListener("offline", offline);
     void readSaved(matchId).then((saved) => {
       if (!active) return;
-      if (saved) { applyFeed(saved.match.recentBalls, true); applyMatch(saved.match, saved.savedAt, false); }
+      if (saved) {
+        applyFeed(saved.match.recentBalls, true);
+        applyMatch(saved.match, saved.savedAt, false);
+        setHasMoreOlder((saved.match.recentBalls[0]?.seq ?? 1) > 1);
+      }
       void connect();
     });
     return () => {
-      active = false; abort.abort(); disposeSocket(); window.clearTimeout(retryTimer);
+      active = false; abort.abort(); olderAbortRef.current?.abort(); disposeSocket(); window.clearTimeout(retryTimer);
       window.removeEventListener("online", retry); window.removeEventListener("offline", offline);
     };
   }, [matchId, acceptMessage]);
 
   async function older() {
-    if (loadingOlder || !feedRef.current.length) return;
-    setLoadingOlder(true); setOlderError("");
+    if (olderBusyRef.current || !feedRef.current.length) return;
+    const targetMatch = matchId;
     const first = feedRef.current[0].seq;
+    if (first <= 1) { setHasMoreOlder(false); return; }
+    const controller = new AbortController();
+    olderAbortRef.current = controller;
+    olderBusyRef.current = true;
+    setLoadingOlder(true); setOlderError("");
     try {
-      const { balls } = await request(`/api/matches/${encodeURIComponent(matchId)}/balls?since=${Math.max(0, first - 101)}`, BallsResponseSchema);
-      if (activeId.current !== matchId) return;
-      feedRef.current = mergeBalls(feedRef.current, balls.filter((ball) => ball.seq < first));
+      let incoming: Ball[];
+      let more: boolean;
+      try {
+        const page = await request(
+          `/api/matches/${encodeURIComponent(targetMatch)}/balls/page?before=${first}&limit=50`,
+          BallsPageResponseSchema,
+          { signal: controller.signal },
+        );
+        incoming = page.balls.filter((ball) => ball.seq < first);
+        more = page.hasMore && (page.nextBefore === null ? incoming.length > 0 : page.nextBefore > 0);
+      } catch (pageError) {
+        if (controller.signal.aborted) return;
+        // Gracefully fall back to the existing /balls?since=... endpoint if /balls/page is absent.
+        if (pageError instanceof ApiError && (pageError.status === 404 || pageError.status === 501)) {
+          const { balls } = await request(
+            `/api/matches/${encodeURIComponent(targetMatch)}/balls?since=${Math.max(0, first - 101)}`,
+            BallsResponseSchema,
+            { signal: controller.signal },
+          );
+          incoming = balls.filter((ball) => ball.seq < first);
+          const mergedFirst = incoming[0]?.seq ?? first;
+          more = mergedFirst > 1 && incoming.length > 0;
+        } else {
+          throw pageError;
+        }
+      }
+      if (controller.signal.aborted || activeId.current !== targetMatch) return;
+      feedRef.current = mergeBalls(feedRef.current, incoming);
       setFeed(feedRef.current);
+      setHasMoreOlder(more && (feedRef.current[0]?.seq ?? 0) > 1);
     } catch (failure) {
-      setOlderError(failure instanceof Error ? failure.message : "Cannot load older deliveries.");
-    } finally { setLoadingOlder(false); }
+      if (!controller.signal.aborted && activeId.current === targetMatch) {
+        setOlderError(failure instanceof Error ? failure.message : "Cannot load older deliveries.");
+      }
+    } finally {
+      if (olderAbortRef.current === controller) {
+        olderAbortRef.current = null;
+        olderBusyRef.current = false;
+        setLoadingOlder(false);
+      }
+    }
   }
 
-  return { match, feed, messages, leaders, summaries, connection, error, updatedAt,
-    announcement, wicket, syncRevision, boardRevision, retry: () => retryRef.current(),
-    refreshSide: () => refreshRef.current(), acceptMessage, older, loadingOlder, olderError };
+  return {
+    match, feed, messages, leaders, summaries,
+    leadersState, messagesState, summariesState,
+    connection, error, updatedAt, announcement, wicket, syncRevision, boardRevision,
+    retry: () => retryRef.current(),
+    refreshSide: () => refreshRef.current(),
+    retryLeaders: () => retryLeadersRef.current(),
+    retryMessages: () => retryMessagesRef.current(),
+    retrySummaries: () => retrySummariesRef.current(),
+    loadPreviousSummaries: (cycle: number) => loadPreviousSummariesRef.current(cycle),
+    acceptMessage, older, loadingOlder, olderError, hasMoreOlder,
+  };
 }

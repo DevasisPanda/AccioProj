@@ -14,7 +14,7 @@ export default defineConfig({
       generateBundle(_config, bundle) {
         const files = Object.keys(bundle).filter((name) => /\.(js|css)$/.test(name));
         const version = files.join("-");
-        const shell = ["/", "/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png", ...files.map((file) => "/" + file)];
+        const shell = ["/", "/theme-init.js", "/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png", ...files.map((file) => "/" + file)];
         this.emitFile({ type: "asset", fileName: "sw.js", source: `
 const cacheName = "krikbuzz-shell-" + ${JSON.stringify(version)};
 const shell = ${JSON.stringify(shell)};

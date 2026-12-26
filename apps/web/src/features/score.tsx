@@ -1,7 +1,13 @@
-import { Activity, ChevronDown, ChevronUp, Flag, Radio, WifiOff, Zap } from "lucide-react";
-import type { Ball, Match, Summary } from "@krikbuzz/contracts";
-import { useState } from "react";
-import type { Connection } from "../data/matchStore.js";
+import {
+  Activity, ArrowUp, BarChart3, ChevronDown, ChevronUp, Flag, History, Radio, RefreshCw, Trophy, WifiOff, Zap,
+} from "lucide-react";
+import type { Ball, Batter, Bowler, Innings, Match, Summary } from "@krikbuzz/contracts";
+import {
+  computeExtras, computeFallOfWickets, computeOverTotals, computePartnerships, formatOvers, getMatchResult,
+} from "@krikbuzz/cricket";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { Connection, PanelState } from "../data/matchStore.js";
+import { MatchCharts } from "./charts.js";
 
 export function initials(team: string): string {
   return ({ India: "IND", Australia: "AUS" } as Record<string, string>)[team] ?? team.slice(0, 3).toUpperCase();
@@ -15,80 +21,489 @@ export function Outcome({ ball }: { ball: Ball }) {
           ball.totalRuns === 0 ? "·" : String(ball.totalRuns);
   const tone = ball.isWicket ? "wicket" : ball.extrasType !== "none" ? "extra" :
     ball.runsOffBat === 4 ? "four" : ball.runsOffBat === 6 ? "six" : "normal";
-  return <span className={`outcome outcome--${tone}`} aria-label={
-    ball.isWicket ? "Wicket" : ball.extrasType !== "none" ? `${ball.extrasType.replaceAll("_", " ")}, ${ball.totalRuns} total runs` : `${ball.totalRuns} runs`
-  }>{label}</span>;
+  return (
+    <span
+      className={`outcome outcome--${tone}`}
+      aria-label={
+        ball.isWicket
+          ? "Wicket"
+          : ball.extrasType !== "none"
+            ? `${ball.extrasType.replaceAll("_", " ")}, ${ball.totalRuns} total runs`
+            : `${ball.totalRuns} runs`
+      }
+    >
+      {label}
+    </span>
+  );
 }
 
 const connectionLabels: Record<Connection, string> = {
-  live: "Live", loading: "Connecting", reconnecting: "Reconnecting", syncing: "Syncing missed balls",
-  offline: "Offline snapshot", error: "Connection interrupted",
+  live: "Live",
+  loading: "Connecting",
+  reconnecting: "Reconnecting",
+  syncing: "Syncing missed balls",
+  offline: "Offline snapshot",
+  error: "Connection interrupted",
 };
 
 export function StatusBadge({ connection }: { connection: Connection }) {
-  return <span className={`status-badge ${connection === "live" ? "is-live" : ""}`}>
-    {connection === "live" ? <span className="live-dot" aria-hidden="true" /> :
-      connection === "offline" ? <WifiOff size={14} /> : <Radio size={14} />}
-    {connectionLabels[connection]}
-  </span>;
+  return (
+    <span className={`status-badge ${connection === "live" ? "is-live" : ""}`}>
+      {connection === "live"
+        ? <span className="live-dot" aria-hidden="true" />
+        : connection === "offline"
+          ? <WifiOff size={14} aria-hidden="true" />
+          : <Radio size={14} aria-hidden="true" />}
+      {connectionLabels[connection]}
+    </span>
+  );
 }
 
-export function ScoreHeader({ match, connection, updatedAt }: {
-  match: Match; connection: Connection; updatedAt: number | null;
+function relativeAge(timestamp: number, now: number): string {
+  const seconds = Math.max(0, Math.floor((now - timestamp) / 1000));
+  if (seconds < 5) return "just now";
+  if (seconds < 60) return `${seconds}s ago`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h ago`;
+}
+
+function deriveTablesFromBalls(balls: readonly Ball[]): { batters: Batter[]; bowlers: Bowler[]; runs: number; wickets: number; legalBalls: number } {
+  const batterMap = new Map<string, Batter>();
+  const bowlerMap = new Map<string, Bowler>();
+  let runs = 0;
+  let wickets = 0;
+  let legalBalls = 0;
+
+  const ensureBatter = (name: string) => {
+    let entry = batterMap.get(name);
+    if (!entry) {
+      entry = { name, runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0, isOut: false };
+      batterMap.set(name, entry);
+    }
+    return entry;
+  };
+
+  for (const ball of [...balls].sort((a, b) => a.seq - b.seq)) {
+    runs += ball.totalRuns;
+    if (ball.isWicket) wickets += 1;
+    if (ball.isLegal) legalBalls += 1;
+    const striker = ensureBatter(ball.strikerName);
+    ensureBatter(ball.nonStrikerName);
+    striker.runs += ball.runsOffBat;
+    if (ball.extrasType !== "wide") striker.balls += 1;
+    if (ball.runsOffBat === 4) striker.fours += 1;
+    if (ball.runsOffBat === 6) striker.sixes += 1;
+    striker.strikeRate = striker.balls > 0 ? Number(((striker.runs * 100) / striker.balls).toFixed(1)) : 0;
+    if (ball.dismissedBatter) ensureBatter(ball.dismissedBatter).isOut = true;
+
+    let bowler = bowlerMap.get(ball.bowlerName);
+    if (!bowler) {
+      bowler = { name: ball.bowlerName, legalBalls: 0, overs: "0.0", runsConceded: 0, wickets: 0, economy: 0 };
+      bowlerMap.set(ball.bowlerName, bowler);
+    }
+    bowler.legalBalls += Number(ball.isLegal);
+    if (ball.extrasType !== "bye" && ball.extrasType !== "leg_bye") bowler.runsConceded += ball.totalRuns;
+    if (ball.isWicket && ball.wicketType !== "run_out") bowler.wickets += 1;
+    bowler.overs = formatOvers(bowler.legalBalls);
+    bowler.economy = bowler.legalBalls > 0 ? Number(((bowler.runsConceded * 6) / bowler.legalBalls).toFixed(2)) : 0;
+  }
+
+  return { batters: [...batterMap.values()], bowlers: [...bowlerMap.values()], runs, wickets, legalBalls };
+}
+
+function getActiveCrease(score: Match["scoreboard"], currentInningsBalls: readonly Ball[]) {
+  if (score.inningsComplete || score.cycleComplete) return null;
+  const lastBall = currentInningsBalls.at(-1);
+  if (!lastBall) return null;
+  const notOut = score.batters.filter((b) => !b.isOut);
+  const physicalRuns = lastBall.extrasType === "wide"
+    ? lastBall.extrasRuns - 1
+    : lastBall.extrasType === "no_ball"
+      ? lastBall.runsOffBat
+      : lastBall.totalRuns;
+  const oddSwap = physicalRuns % 2 === 1;
+  let predictedStriker = oddSwap ? lastBall.nonStrikerName : lastBall.strikerName;
+  if (lastBall.isLegal && lastBall.ballInOver === 6) {
+    predictedStriker = predictedStriker === lastBall.strikerName ? lastBall.nonStrikerName : lastBall.strikerName;
+  }
+  const striker = notOut.find((b) => b.name === predictedStriker) ?? notOut[0] ?? null;
+  const nonStriker = notOut.find((b) => b.name !== striker?.name) ?? null;
+  const isOverEnd = lastBall.isLegal && lastBall.ballInOver === 6;
+  const currentBowler = isOverEnd ? null : score.bowlers.find((b) => b.name === lastBall.bowlerName) ?? null;
+  return { striker, nonStriker, currentBowler };
+}
+
+export function ScoreHeader({
+  match,
+  balls = [],
+  connection,
+  updatedAt,
+}: {
+  match: Match;
+  balls?: Ball[];
+  connection: Connection;
+  updatedAt: number | null;
 }) {
   const score = match.scoreboard;
   const [expanded, setExpanded] = useState(false);
-  const target = score.target;
-  const cycleLabel = score.cycleComplete ? "Match complete" : score.inningsComplete ? "Innings complete" : `Innings ${score.innings} of 2`;
-  return <section className="score-card" aria-label="Live scoreboard">
-    <div className="score-main">
-      <div className="score-meta"><span className="match-context"><Flag size={14} aria-hidden="true" /> T20 · Demo match · Game {match.matchCycle}</span>
-        <StatusBadge connection={connection} />
-      </div>
-      <div className="score-grid">
-        <div className="score-team">
-          <div className={`team-mark team-mark--${score.battingTeam.toLowerCase()}`} aria-hidden="true">{initials(score.battingTeam)}</div>
-          <div><p className="team-name">{score.battingTeam} <span>batting</span></p>
-            <div className="scoreline">
-              <strong className="score-value" aria-label={`${score.runs} runs for ${score.wickets} wickets`}>{score.runs}<span>/</span>{score.wickets}</strong>
-              <span className="score-overs"><b>{score.overs}</b> / {match.oversLimit} ov</span>
+  const [detailView, setDetailView] = useState<"tables" | "charts">("tables");
+  const [selectedInnings, setSelectedInnings] = useState<Innings>(score.innings);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    setSelectedInnings(score.innings);
+  }, [match.matchCycle, score.innings]);
+
+  useEffect(() => {
+    if (connection === "live" || !updatedAt) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [connection, updatedAt]);
+
+  const result = getMatchResult(score, match.oversLimit);
+  const isTerminal = result.status === "chasing_win" || result.status === "defending_win" || result.status === "tie";
+  const isInningsBreak = result.status === "innings_complete" && score.innings === 1;
+
+  const sourceBalls = balls.length ? balls : match.recentBalls;
+  const cycleBalls = useMemo(
+    () => sourceBalls.filter((b) => b.matchCycle === match.matchCycle),
+    [sourceBalls, match.matchCycle],
+  );
+  const currentInningsBalls = useMemo(
+    () => cycleBalls.filter((b) => b.innings === score.innings),
+    [cycleBalls, score.innings],
+  );
+  const firstInningsBalls = useMemo(
+    () => cycleBalls.filter((b) => b.innings === 1),
+    [cycleBalls],
+  );
+  const lastSix = useMemo(
+    () => match.recentBalls.filter((b) => b.matchCycle === match.matchCycle && b.innings === score.innings).slice(-6),
+    [match.recentBalls, match.matchCycle, score.innings],
+  );
+
+  const activeCrease = useMemo(() => getActiveCrease(score, currentInningsBalls), [score, currentInningsBalls]);
+  const livePartnership = useMemo(() => {
+    const parts = computePartnerships(currentInningsBalls, score.inningsComplete);
+    return parts.at(-1) ?? null;
+  }, [currentInningsBalls, score.inningsComplete]);
+  const liveExtras = useMemo(() => computeExtras(currentInningsBalls), [currentInningsBalls]);
+  const liveExtrasTotal = liveExtras.wide + liveExtras.no_ball + liveExtras.bye + liveExtras.leg_bye;
+
+  const viewInnings: Innings = selectedInnings === 1 && score.innings === 2 ? 1 : score.innings;
+  const viewBalls = useMemo(
+    () => cycleBalls.filter((b) => b.innings === viewInnings),
+    [cycleBalls, viewInnings],
+  );
+  const isPartialView = viewBalls.length > 0 && !(viewBalls[0]!.overNumber === 1 && viewBalls[0]!.ballInOver <= 1);
+  const derivedFirst = useMemo(() => deriveTablesFromBalls(firstInningsBalls), [firstInningsBalls]);
+  const viewTeam = viewInnings === score.innings ? score.battingTeam : score.bowlingTeam;
+  const viewBowlTeam = viewInnings === score.innings ? score.bowlingTeam : score.battingTeam;
+  const viewBatters = viewInnings === score.innings ? score.batters : derivedFirst.batters;
+  const viewBowlers = viewInnings === score.innings ? score.bowlers : derivedFirst.bowlers;
+  const viewExtras = useMemo(() => computeExtras(viewBalls), [viewBalls]);
+  const viewExtrasTotal = viewExtras.wide + viewExtras.no_ball + viewExtras.bye + viewExtras.leg_bye;
+  const viewFow = useMemo(() => computeFallOfWickets(viewBalls), [viewBalls]);
+  const viewPartnerships = useMemo(
+    () => computePartnerships(viewBalls, viewInnings < score.innings || score.inningsComplete),
+    [viewBalls, viewInnings, score.innings, score.inningsComplete],
+  );
+  const maxPartnershipRuns = Math.max(1, ...viewPartnerships.map((p) => p.runs));
+
+  const cycleLabel = isTerminal
+    ? "Match complete"
+    : isInningsBreak
+      ? "Innings break"
+      : `Innings ${score.innings} of 2`;
+
+  return (
+    <section className="score-card" aria-label="Live scoreboard">
+      <div className="score-main">
+        <div className="score-meta">
+          <span className="match-context">
+            <Flag size={14} aria-hidden="true" /> T20 · Demo match · Game {match.matchCycle}
+          </span>
+          <StatusBadge connection={connection} />
+        </div>
+        <div className="score-grid">
+          <div className="score-team">
+            <div className={`team-mark team-mark--${score.battingTeam.toLowerCase()}`} aria-hidden="true">
+              {initials(score.battingTeam)}
+            </div>
+            <div>
+              <p className="team-name">
+                {score.battingTeam} <span>{isTerminal ? "final" : "batting"}</span>
+              </p>
+              <div className="scoreline">
+                <strong className="score-value" aria-label={`${score.runs} runs for ${score.wickets} wickets`}>
+                  {score.runs}<span>/</span>{score.wickets}
+                </strong>
+                <span className="score-overs"><b>{score.overs}</b> / {match.oversLimit} ov</span>
+              </div>
+              {score.innings === 2 && score.target !== null && (
+                <p className="prev-innings-line">
+                  {score.bowlingTeam} <b>{score.target - 1}</b>
+                  {firstInningsBalls.length > 0 && !(firstInningsBalls[0]!.overNumber > 1) ? `/${derivedFirst.wickets} (${formatOvers(derivedFirst.legalBalls)} ov)` : " (1st inn)"}
+                </p>
+              )}
             </div>
           </div>
+          <div className="score-versus">
+            <span className="versus-mark">vs</span>
+            <div className={`team-mark team-mark--${score.bowlingTeam.toLowerCase()}`} aria-hidden="true">
+              {initials(score.bowlingTeam)}
+            </div>
+            <span>{score.bowlingTeam}</span>
+          </div>
+          <div className="score-stat">
+            <span>Current run rate</span>
+            <strong>{score.crr.toFixed(2)}</strong>
+            <small>{cycleLabel}</small>
+          </div>
         </div>
-        <div className="score-versus"><span className="versus-mark">vs</span><div className={`team-mark team-mark--${score.bowlingTeam.toLowerCase()}`} aria-hidden="true">{initials(score.bowlingTeam)}</div><span>{score.bowlingTeam}</span></div>
-        <div className="score-stat"><span>Current run rate</span><strong>{score.crr.toFixed(2)}</strong><small>{cycleLabel}</small></div>
+        <div className="progress-row">
+          <div className="over-progress" aria-hidden="true">
+            <div style={{ width: `${Math.min(100, (score.legalBalls / (match.oversLimit * 6)) * 100)}%` }} />
+          </div>
+          <span>{score.legalBalls} / {match.oversLimit * 6} legal balls</span>
+        </div>
+
+        {isTerminal ? (
+          <div className="result-banner" role="status">
+            <Trophy size={16} aria-hidden="true" />
+            <strong>{result.text}</strong>
+          </div>
+        ) : isInningsBreak ? (
+          <div className="result-banner result-banner--break" role="status">
+            <Flag size={16} aria-hidden="true" />
+            <span>{result.text}</span>
+          </div>
+        ) : score.target !== null && result.status === "in_progress" ? (
+          <div className="chase-line">
+            <Zap size={16} aria-hidden="true" />
+            <b>Target {score.target}</b>
+            <span>Need {result.runsNeeded} from {result.ballsRemaining} ball{result.ballsRemaining === 1 ? "" : "s"}</span>
+            {score.requiredRate !== null && <span>RRR {score.requiredRate.toFixed(2)}</span>}
+          </div>
+        ) : null}
+
+        {!isTerminal && !isInningsBreak && activeCrease && (activeCrease.striker || activeCrease.currentBowler) && (
+          <div className="crease-strip" aria-label="Current players at the crease">
+            {activeCrease.striker && (
+              <span className="crease-item crease-item--striker">
+                <b>{activeCrease.striker.name}*</b> {activeCrease.striker.runs}({activeCrease.striker.balls})
+              </span>
+            )}
+            {activeCrease.nonStriker && (
+              <span className="crease-item">
+                {activeCrease.nonStriker.name} {activeCrease.nonStriker.runs}({activeCrease.nonStriker.balls})
+              </span>
+            )}
+            {activeCrease.currentBowler && (
+              <span className="crease-item crease-item--bowler">
+                Bowl: <b>{activeCrease.currentBowler.name}</b> {activeCrease.currentBowler.wickets}-{activeCrease.currentBowler.runsConceded} ({activeCrease.currentBowler.overs})
+              </span>
+            )}
+            {livePartnership && livePartnership.isActive && (
+              <span className="crease-item">
+                P&apos;ship: <b>{livePartnership.runs}</b>({livePartnership.balls})
+              </span>
+            )}
+            <span className="crease-item">
+              Extras: <b>{liveExtrasTotal}</b>
+            </span>
+          </div>
+        )}
+
+        <div className="recent-strip">
+          <span><Activity size={15} aria-hidden="true" /> Last 6</span>
+          <div className="outcomes">
+            {lastSix.map((ball) => <Outcome key={ball.seq} ball={ball} />)}
+            {!lastSix.length && <span>{score.innings === 2 ? "Innings 2 ready" : "First ball pending"}</span>}
+          </div>
+          <button
+            type="button"
+            className="score-toggle"
+            aria-expanded={expanded}
+            aria-controls="scorecard-details"
+            onClick={() => setExpanded((show) => !show)}
+          >
+            Scorecard {expanded ? <ChevronUp size={16} aria-hidden="true" /> : <ChevronDown size={16} aria-hidden="true" />}
+          </button>
+        </div>
+        {connection !== "live" && updatedAt && (
+          <p className="freshness">
+            Last updated {new Date(updatedAt).toLocaleTimeString()} · {relativeAge(updatedAt, now)}
+          </p>
+        )}
       </div>
-      <div className="progress-row">
-        <div className="over-progress"><div style={{ width: `${Math.min(100, score.legalBalls / (match.oversLimit * 6) * 100)}%` }} /></div>
-        <span>{score.legalBalls} / {match.oversLimit * 6} legal balls</span>
+
+      <div id="scorecard-details" className="score-details" hidden={!expanded}>
+        <div className="score-details-toolbar">
+          <div className="segmented" aria-label="Scorecard view">
+            <button
+              type="button"
+              className={detailView === "tables" ? "selected" : ""}
+              aria-pressed={detailView === "tables"}
+              onClick={() => setDetailView("tables")}
+            >
+              Tables
+            </button>
+            <button
+              type="button"
+              className={detailView === "charts" ? "selected" : ""}
+              aria-pressed={detailView === "charts"}
+              onClick={() => setDetailView("charts")}
+            >
+              <BarChart3 size={14} aria-hidden="true" /> Charts
+            </button>
+          </div>
+          {score.innings === 2 && (
+            <div className="segmented" aria-label="Select innings">
+              <button
+                type="button"
+                className={viewInnings === 1 ? "selected" : ""}
+                aria-pressed={viewInnings === 1}
+                onClick={() => setSelectedInnings(1)}
+              >
+                Innings 1
+              </button>
+              <button
+                type="button"
+                className={viewInnings === 2 ? "selected" : ""}
+                aria-pressed={viewInnings === 2}
+                onClick={() => setSelectedInnings(2)}
+              >
+                Innings 2
+              </button>
+            </div>
+          )}
+        </div>
+
+        {isPartialView && (
+          <p className="partial-note">
+            Derived from loaded deliveries (starting over {viewBalls[0]!.overNumber}). Load older deliveries for full innings stats.
+          </p>
+        )}
+
+        {detailView === "tables" ? (
+          <>
+            <div className="score-tables-grid">
+              <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby="batting-table-caption">
+                <table>
+                  <caption id="batting-table-caption">Batting · {viewTeam}</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Batter</th>
+                      <th scope="col">R</th>
+                      <th scope="col">B</th>
+                      <th scope="col">4s</th>
+                      <th scope="col">6s</th>
+                      <th scope="col">SR</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {viewBatters.map((batter) => (
+                      <tr key={batter.name}>
+                        <th scope="row">{batter.name}{batter.isOut ? "" : " *"}</th>
+                        <td>{batter.runs}</td>
+                        <td>{batter.balls}</td>
+                        <td>{batter.fours}</td>
+                        <td>{batter.sixes}</td>
+                        <td>{batter.strikeRate.toFixed(1)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby="bowling-table-caption">
+                <table>
+                  <caption id="bowling-table-caption">Bowling · {viewBowlTeam}</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Bowler</th>
+                      <th scope="col">O</th>
+                      <th scope="col">R</th>
+                      <th scope="col">W</th>
+                      <th scope="col">Econ</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {viewBowlers.map((bowler) => (
+                      <tr key={bowler.name}>
+                        <th scope="row">{bowler.name}</th>
+                        <td>{bowler.overs}</td>
+                        <td>{bowler.runsConceded}</td>
+                        <td>{bowler.wickets}</td>
+                        <td>{bowler.economy.toFixed(2)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="score-extras-grid">
+              <div className="extras-card">
+                <h4>Extras</h4>
+                <p>
+                  <b>{viewExtrasTotal}</b>
+                  <span>Wd {viewExtras.wide} · Nb {viewExtras.no_ball} · B {viewExtras.bye} · Lb {viewExtras.leg_bye}</span>
+                </p>
+              </div>
+              <div className="extras-card">
+                <h4>Fall of wickets</h4>
+                {viewFow.length ? (
+                  <ol className="fow-list">
+                    {viewFow.map((fall) => (
+                      <li key={fall.seq}>
+                        <b>{fall.runs}-{fall.wicketNumber}</b> ({fall.batter}, {fall.overs})
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="muted">No wickets fallen in loaded deliveries.</p>
+                )}
+              </div>
+            </div>
+
+            {viewPartnerships.length > 0 && (
+              <div className="partnerships-card">
+                <h4>Partnerships</h4>
+                <ul className="partnership-list">
+                  {viewPartnerships.map((p) => (
+                    <li key={`${p.innings}-${p.number}`}>
+                      <div className="partnership-names">
+                        <span>{p.batterA} ({p.batterARuns})</span>
+                        <strong>{p.runs} ({p.balls}) {p.isActive ? "*" : ""}</strong>
+                        <span>{p.batterB} ({p.batterBRuns})</span>
+                      </div>
+                      <div className="partnership-track" aria-hidden="true">
+                        <div style={{ width: `${Math.max(4, (p.runs / maxPartnershipRuns) * 100)}%` }} />
+                      </div>
+                      {p.extras > 0 && <small>{p.extras} extra{p.extras === 1 ? "" : "s"}</small>}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </>
+        ) : (
+          <MatchCharts
+            balls={sourceBalls}
+            match={match}
+            selectedInnings={viewInnings}
+            batters={viewBatters}
+            label={`${viewTeam} · Innings ${viewInnings}`}
+          />
+        )}
       </div>
-      {target !== null && <div className="chase-line"><Zap size={16} aria-hidden="true" /><b>Target {target}</b>
-        <span>{score.runs >= target ? "Target reached" : `Need ${target - score.runs} from ${Math.max(0, match.oversLimit * 6 - score.legalBalls)} balls`}</span>
-        {score.requiredRate !== null && <span>RRR {score.requiredRate.toFixed(2)}</span>}
-      </div>}
-      <div className="recent-strip">
-        <span><Activity size={15} aria-hidden="true" /> Last 6</span>
-        <div className="outcomes">{match.recentBalls.slice(-6).map((ball) => <Outcome key={ball.seq} ball={ball} />)}
-          {!match.recentBalls.length && <span>First ball pending</span>}</div>
-        <button type="button" className="score-toggle" aria-expanded={expanded} aria-controls="scorecard-details" onClick={() => setExpanded((show) => !show)}>
-          Scorecard {expanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
-        </button>
-      </div>
-      {connection !== "live" && updatedAt && <p className="freshness">Last updated {new Date(updatedAt).toLocaleTimeString()}</p>}
-    </div>
-    <div id="scorecard-details" className="score-details" hidden={!expanded}>
-      <table><caption>Batting · {score.battingTeam}</caption>
-        <thead><tr><th scope="col">Batter</th><th scope="col">R</th><th scope="col">B</th><th scope="col">4s</th><th scope="col">6s</th><th scope="col">SR</th></tr></thead>
-        <tbody>{score.batters.map((batter) => <tr key={batter.name}><th scope="row">{batter.name}{batter.isOut ? "" : " *"}</th>
-          <td>{batter.runs}</td><td>{batter.balls}</td><td>{batter.fours}</td><td>{batter.sixes}</td><td>{batter.strikeRate.toFixed(1)}</td></tr>)}</tbody>
-      </table>
-      <table><caption>Bowling · {score.bowlingTeam}</caption>
-        <thead><tr><th scope="col">Bowler</th><th scope="col">O</th><th scope="col">R</th><th scope="col">W</th><th scope="col">Econ</th></tr></thead>
-        <tbody>{score.bowlers.map((bowler) => <tr key={bowler.name}><th scope="row">{bowler.name}</th>
-          <td>{bowler.overs}</td><td>{bowler.runsConceded}</td><td>{bowler.wickets}</td><td>{bowler.economy.toFixed(2)}</td></tr>)}</tbody>
-      </table>
-    </div>
-  </section>;
+    </section>
+  );
 }
 
 function line(ball: Ball) {
@@ -97,49 +512,268 @@ function line(ball: Ball) {
   return `${ball.bowlerName} to ${ball.strikerName}, ${ball.runsOffBat} off the bat${extras}.`;
 }
 
-export function Feed({ balls, summaries, match, older, loadingOlder, olderError }: {
-  balls: Ball[]; summaries: Summary[]; match: Match; older: () => void; loadingOlder: boolean; olderError: string;
+export function Feed({
+  balls,
+  summaries,
+  summariesState,
+  onRetrySummaries,
+  onLoadPreviousSummaries,
+  match,
+  older,
+  loadingOlder,
+  olderError,
+  hasMoreOlder = true,
+}: {
+  balls: Ball[];
+  summaries: Summary[];
+  summariesState?: PanelState;
+  onRetrySummaries?: () => void;
+  onLoadPreviousSummaries?: (cycle: number) => Promise<void>;
+  match: Match;
+  older: () => void;
+  loadingOlder: boolean;
+  olderError: string;
+  hasMoreOlder?: boolean;
 }) {
   const [filter, setFilter] = useState<"all" | "key">("all");
-  const visible = [...balls].reverse().filter((ball) => filter === "all" || ball.isWicket || ball.runsOffBat >= 4);
-  const header = (ball: Ball) => `Game ${ball.matchCycle} · Innings ${ball.innings} · Over ${ball.overNumber}`;
-  return <section className="panel feed-panel" aria-labelledby="feed-heading">
-    <div className="panel-heading">
-      <div><p className="eyebrow">Ball by ball</p><h2 id="feed-heading">Match commentary</h2></div>
-      <span className="live-small"><span className="live-dot" /> Latest first</span>
-    </div>
-    <div className="feed-controls"><div className="segmented" aria-label="Delivery filter">
-      <button className={filter === "all" ? "selected" : ""} aria-pressed={filter === "all"} onClick={() => setFilter("all")}>All balls</button>
-      <button className={filter === "key" ? "selected" : ""} aria-pressed={filter === "key"} onClick={() => setFilter("key")}>Highlights</button>
-    </div><span>{match.scoreboard.battingTeam} innings</span></div>
-    {summaries.filter((summary) => summary.matchCycle === match.matchCycle).map((summary) => <details className="innings-summary" key={summary.throughSeq}>
-      <summary className="summary-title"><Zap size={16} aria-hidden="true" /> Innings {summary.innings} recap <ChevronDown size={16} aria-hidden="true" /></summary>
-      <p>{summary.summaryText}</p><ul>{summary.highlights.map((highlight) => <li key={highlight}>{highlight}</li>)}</ul>
-    </details>)}
-    {!visible.length && <div className="empty-state"><Activity size={27} /><h3>{filter === "key" ? "No highlights yet" : "The first ball is coming"}</h3><p>{filter === "key" ? "Boundaries and wickets will appear here." : "New deliveries will be shown automatically."}</p></div>}
-    <ol className="delivery-feed">
-      {visible.map((ball, index) => {
-        const previous = visible[index - 1];
-        const showGroup = !previous || header(ball) !== header(previous);
-        const label = `${ball.overNumber - 1}.${ball.isLegal ? ball.ballInOver : ball.ballInOver + 1}`;
-        return <li key={ball.seq}>
-          {showGroup && <p className="over-heading">{header(ball)}</p>}
-          <article className={`delivery ${ball.isWicket ? "delivery--wicket" : ""}`} aria-label={`Delivery ${ball.seq}, ball ${label}`}>
-            <span className="ball-time">{label}<small>{!ball.isLegal ? "Extra" : "Ball"}</small></span>
-            <Outcome ball={ball} />
-            <div className="delivery-text">
-              <div className="delivery-players">{ball.bowlerName} <span>to</span> {ball.strikerName}
-                {ball.isWicket && <b className="wicket-label">WICKET</b>}</div>
-              <p>{ball.commentary || line(ball)}</p>
-              {!ball.commentary && <small className="pending-commentary">Commentary updating…</small>}
-            </div>
-          </article>
-        </li>;
-      })}
-    </ol>
-    {olderError && <p className="inline-error" role="alert">{olderError}</p>}
-    {balls[0]?.seq > 1 && <div className="feed-footer"><button className="outline-button" disabled={loadingOlder} onClick={older}>
-      {loadingOlder ? "Loading…" : "Load older deliveries"} <ChevronDown size={16} />
-    </button></div>}
-  </section>;
+  const [windowLimit, setWindowLimit] = useState(80);
+  const [showPrevRecaps, setShowPrevRecaps] = useState(false);
+  const [pendingNew, setPendingNew] = useState(0);
+  const feedTopRef = useRef<HTMLElement>(null);
+  const lastTopSeqRef = useRef(0);
+  const scrolledAwayRef = useRef(false);
+
+  useEffect(() => {
+    const onScroll = () => {
+      const rect = feedTopRef.current?.getBoundingClientRect();
+      const away = rect ? rect.top < -240 : window.scrollY > 420;
+      scrolledAwayRef.current = away;
+      if (!away) setPendingNew(0);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  useEffect(() => {
+    const newest = balls.at(-1)?.seq ?? 0;
+    if (lastTopSeqRef.current > 0 && newest > lastTopSeqRef.current && scrolledAwayRef.current) {
+      setPendingNew((count) => count + (newest - lastTopSeqRef.current));
+    }
+    lastTopSeqRef.current = newest;
+  }, [balls]);
+
+  useEffect(() => {
+    setWindowLimit(80);
+    setPendingNew(0);
+    lastTopSeqRef.current = balls.at(-1)?.seq ?? 0;
+  }, [match.id]);
+
+  const overTotalsMap = useMemo(() => {
+    const map = new Map<string, { runs: number; wickets: number; complete: boolean }>();
+    const byCycle = new Map<number, Ball[]>();
+    for (const ball of balls) {
+      const list = byCycle.get(ball.matchCycle) ?? [];
+      list.push(ball);
+      byCycle.set(ball.matchCycle, list);
+    }
+    for (const [cycle, list] of byCycle) {
+      for (const over of computeOverTotals(list, match.oversLimit, cycle < match.matchCycle)) {
+        map.set(`${cycle}/${over.innings}/${over.over}`, {
+          runs: over.runs,
+          wickets: over.wickets,
+          complete: over.complete,
+        });
+      }
+    }
+    return map;
+  }, [balls, match.oversLimit, match.matchCycle]);
+
+  const reversed = useMemo(
+    () => [...balls].reverse().filter((ball) => filter === "all" || ball.isWicket || ball.runsOffBat >= 4),
+    [balls, filter],
+  );
+  const visible = reversed.slice(0, windowLimit);
+  const hiddenLoaded = Math.max(0, reversed.length - visible.length);
+
+  const currentSummaries = summaries.filter((summary) => summary.matchCycle === match.matchCycle);
+  const previousSummaries = summaries.filter((summary) => summary.matchCycle < match.matchCycle)
+    .sort((a, b) => b.matchCycle - a.matchCycle || b.innings - a.innings);
+
+  const groupKey = (ball: Ball) => `${ball.matchCycle}/${ball.innings}/${ball.overNumber}`;
+  const groupLabel = (ball: Ball) => `Game ${ball.matchCycle} · Innings ${ball.innings} · Over ${ball.overNumber}`;
+
+  function jumpToLive() {
+    setPendingNew(0);
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    feedTopRef.current?.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
+  }
+
+  return (
+    <section ref={feedTopRef} className="panel feed-panel" aria-labelledby="feed-heading">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Ball by ball</p>
+          <h2 id="feed-heading">Match commentary</h2>
+        </div>
+        <span className="live-small"><span className="live-dot" aria-hidden="true" /> Latest first</span>
+      </div>
+
+      <div className="feed-controls">
+        <div className="segmented" aria-label="Delivery filter">
+          <button type="button" className={filter === "all" ? "selected" : ""} aria-pressed={filter === "all"} onClick={() => setFilter("all")}>
+            All balls
+          </button>
+          <button type="button" className={filter === "key" ? "selected" : ""} aria-pressed={filter === "key"} onClick={() => setFilter("key")}>
+            Highlights
+          </button>
+        </div>
+        <span>{match.scoreboard.battingTeam} innings</span>
+      </div>
+
+      {pendingNew > 0 && (
+        <div className="jump-live-bar">
+          <button type="button" className="jump-live-button" onClick={jumpToLive}>
+            <ArrowUp size={15} aria-hidden="true" />
+            {pendingNew} new ball{pendingNew === 1 ? "" : "s"} · Jump to live
+          </button>
+        </div>
+      )}
+
+      {summariesState && (summariesState.status === "error" || summariesState.status === "stale") && (
+        <div className="panel-alert" role="status">
+          <span>{summariesState.status === "stale" ? "Recaps may be out of date." : "Could not load innings recaps."}</span>
+          {onRetrySummaries && (
+            <button type="button" className="outline-button" onClick={onRetrySummaries}>
+              <RefreshCw size={14} aria-hidden="true" /> Retry
+            </button>
+          )}
+        </div>
+      )}
+
+      {currentSummaries.map((summary) => (
+        <details className="innings-summary" key={`${summary.matchCycle}/${summary.innings}/${summary.throughSeq}`}>
+          <summary className="summary-title">
+            <Zap size={16} aria-hidden="true" /> Innings {summary.innings} recap
+            <ChevronDown size={16} aria-hidden="true" />
+          </summary>
+          <p>{summary.summaryText}</p>
+          <ul>{summary.highlights.map((highlight) => <li key={highlight}>{highlight}</li>)}</ul>
+        </details>
+      ))}
+
+      {(previousSummaries.length > 0 || match.matchCycle > 1) && (
+        <div className="prev-recaps-wrap">
+          <button
+            type="button"
+            className="text-toggle"
+            aria-expanded={showPrevRecaps}
+            onClick={() => {
+              const next = !showPrevRecaps;
+              setShowPrevRecaps(next);
+              if (next && match.matchCycle > 1 && onLoadPreviousSummaries) {
+                void onLoadPreviousSummaries(match.matchCycle - 1);
+              }
+            }}
+          >
+            <History size={15} aria-hidden="true" />
+            Previous game recaps {previousSummaries.length ? `(${previousSummaries.length})` : ""}
+            {showPrevRecaps ? <ChevronUp size={15} aria-hidden="true" /> : <ChevronDown size={15} aria-hidden="true" />}
+          </button>
+          {showPrevRecaps && (
+            previousSummaries.length ? (
+              <div className="prev-recaps-list">
+                {previousSummaries.map((summary) => (
+                  <details className="innings-summary innings-summary--prev" key={`${summary.matchCycle}/${summary.innings}/${summary.throughSeq}`}>
+                    <summary className="summary-title">
+                      Game {summary.matchCycle} · Innings {summary.innings} recap
+                      <ChevronDown size={16} aria-hidden="true" />
+                    </summary>
+                    <p>{summary.summaryText}</p>
+                    <ul>{summary.highlights.map((highlight) => <li key={highlight}>{highlight}</li>)}</ul>
+                  </details>
+                ))}
+              </div>
+            ) : (
+              <p className="empty-inline">No archived recaps available yet for Game {match.matchCycle - 1}.</p>
+            )
+          )}
+        </div>
+      )}
+
+      {!visible.length && (
+        <div className="empty-state">
+          <Activity size={27} aria-hidden="true" />
+          <h3>{filter === "key" ? "No highlights yet" : "The first ball is coming"}</h3>
+          <p>{filter === "key" ? "Boundaries and wickets will appear here." : "New deliveries will be shown automatically."}</p>
+        </div>
+      )}
+
+      <ol className="delivery-feed">
+        {visible.map((ball, index) => {
+          const previous = visible[index - 1];
+          const showGroup = !previous || groupKey(ball) !== groupKey(previous);
+          const overStat = overTotalsMap.get(groupKey(ball));
+          const label = `${ball.overNumber - 1}.${ball.isLegal ? ball.ballInOver : ball.ballInOver + 1}`;
+          const toneClass = ball.isWicket
+            ? "delivery--wicket"
+            : ball.runsOffBat === 6
+              ? "delivery--six"
+              : ball.runsOffBat === 4
+                ? "delivery--four"
+                : ball.extrasType !== "none"
+                  ? "delivery--extra"
+                  : "";
+          return (
+            <li key={ball.seq}>
+              {showGroup && (
+                <div className="over-heading">
+                  <span>{groupLabel(ball)}</span>
+                  {overStat && (
+                    <span className="over-heading-stat">
+                      {overStat.runs} run{overStat.runs === 1 ? "" : "s"}
+                      {overStat.wickets > 0 ? ` · ${overStat.wickets}W` : ""}
+                      {overStat.complete ? "" : " · live"}
+                    </span>
+                  )}
+                </div>
+              )}
+              <article className={`delivery ${toneClass}`} aria-label={`Delivery ${ball.seq}, ball ${label}`}>
+                <span className="ball-time">
+                  {label}
+                  <small>{!ball.isLegal ? "Extra" : "Ball"}</small>
+                </span>
+                <Outcome ball={ball} />
+                <div className="delivery-text">
+                  <div className="delivery-players">
+                    {ball.bowlerName} <span>to</span> {ball.strikerName}
+                    {ball.isWicket && <b className="wicket-label">WICKET</b>}
+                    {!ball.isWicket && ball.runsOffBat === 6 && <b className="six-label">SIX</b>}
+                    {!ball.isWicket && ball.runsOffBat === 4 && <b className="four-label">FOUR</b>}
+                  </div>
+                  <p>{ball.commentary || line(ball)}</p>
+                  {!ball.commentary && <small className="pending-commentary">Commentary updating…</small>}
+                </div>
+              </article>
+            </li>
+          );
+        })}
+      </ol>
+
+      {olderError && <p className="inline-error feed-error" role="alert">{olderError}</p>}
+      {(hiddenLoaded > 0 || (hasMoreOlder && (balls[0]?.seq ?? 0) > 1)) && (
+        <div className="feed-footer">
+          {hiddenLoaded > 0 && (
+            <button type="button" className="outline-button" onClick={() => setWindowLimit((n) => n + 80)}>
+              Show more ({hiddenLoaded} loaded) <ChevronDown size={16} aria-hidden="true" />
+            </button>
+          )}
+          {hasMoreOlder && (balls[0]?.seq ?? 0) > 1 && (
+            <button type="button" className="outline-button" disabled={loadingOlder} onClick={older}>
+              {loadingOlder ? "Loading…" : "Load older deliveries"} <ChevronDown size={16} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      )}
+    </section>
+  );
 }
