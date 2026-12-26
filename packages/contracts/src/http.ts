@@ -79,6 +79,41 @@ export function parseCycle(input: unknown): number | undefined {
   return input === undefined ? undefined : positiveDecimalSchema.parse(input);
 }
 
+export function parseBefore(input: unknown): number | undefined {
+  return input === undefined ? undefined : positiveDecimalSchema.parse(input);
+}
+
+export const BallsPageResponseSchema = z.object({
+  balls: z.array(BallSchema),
+  hasMore: z.boolean(),
+  nextBefore: CursorSchema.nullable(),
+}).strict();
+
+export const AiStatusResponseSchema = z.object({
+  mode: z.enum(['real', 'degraded', 'test']),
+  status: z.enum(['available', 'limited', 'unavailable']),
+  label: z.string().min(1),
+  circuitOpen: z.boolean().optional(),
+}).strict();
+
+export const PersonalRankResponseSchema = z.object({
+  matchCycle: PositiveIntegerSchema,
+  rank: PositiveIntegerSchema.nullable(),
+  points: z.number().int().nonnegative(),
+  predictionsCount: z.number().int().nonnegative(),
+  exactHits: z.number().int().nonnegative(),
+  adjacentHits: z.number().int().nonnegative(),
+  misses: z.number().int().nonnegative(),
+  currentStreak: z.number().int().nonnegative(),
+  accuracyPct: z.number().finite().min(0).max(100),
+  totalRanked: z.number().int().nonnegative(),
+}).strict();
+
+export const PushStatusResponseSchema = z.object({
+  subscribed: z.boolean(),
+  matchId: IdSchema,
+}).strict();
+
 export const HealthResponseSchema = z.object({ status: z.literal('ok') }).strict();
 export const UnavailableHealthResponseSchema = z.object({ status: z.literal('unavailable') }).strict();
 export const AuthResponseSchema = z.object({ token: z.string().min(1), user: UserSchema }).strict();
@@ -115,3 +150,7 @@ export type SimulateResponse = z.infer<typeof SimulateResponseSchema>;
 export type ChatHistoryResponse = z.infer<typeof ChatHistoryResponseSchema>;
 export type PredictionHistoryResponse = z.infer<typeof PredictionHistoryResponseSchema>;
 export type SummariesResponse = z.infer<typeof SummariesResponseSchema>;
+export type BallsPageResponse = z.infer<typeof BallsPageResponseSchema>;
+export type AiStatusResponse = z.infer<typeof AiStatusResponseSchema>;
+export type PersonalRankResponse = z.infer<typeof PersonalRankResponseSchema>;
+export type PushStatusResponse = z.infer<typeof PushStatusResponseSchema>;

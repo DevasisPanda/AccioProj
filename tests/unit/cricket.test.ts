@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   initialState, applyDelivery, computeScorecard, generateDelivery, getNextPrediction, prepareNextDelivery,
+  getMatchResult, computeExtras, computeFallOfWickets, computePartnerships, computeOverTotals,
   type Delivery, type MatchContext,
 } from '@krikbuzz/cricket';
 import { BallSchema, ScoreboardSchema } from '@krikbuzz/contracts';
@@ -219,5 +220,51 @@ describe('SIM-1 simulator', () => {
     expect(state.scoreboard).toMatchObject({ throughSeq: 120, overs: '20.0', inningsComplete: true });
     expect(state.scoreboard.bowlers.map((bowler) => [bowler.name, bowler.legalBalls]))
       .toEqual([['Z', 24], ['Y', 24], ['X', 24], ['W', 24], ['V', 24]]);
+  });
+});
+
+describe('BUG-06 terminal match results and cricket derivation helpers', () => {
+  it('computes chasing win by wickets, defending win by runs, tie, all-out loss, and live chase accurately', () => {
+    const base = {
+      matchCycle: 1, innings: 2 as const, throughSeq: 12,
+      battingTeam: 'Australia', bowlingTeam: 'India',
+      crr: 6, batters: [], bowlers: [], cycleComplete: true,
+    };
+    // Tie at quota (1-over game, India 0/0, target 1, Australia 0/0 after 1.0)
+    expect(getMatchResult({ ...base, runs: 0, wickets: 0, legalBalls: 6, overs: '1.0', target: 1, requiredRate: null, inningsComplete: true }, 1))
+      .toEqual({ status: 'tie', winner: null, margin: 0, unit: null, runsNeeded: 0, ballsRemaining: 0, text: 'Match tied' });
+    // Defending win by 1 run (India 1/0, target 2, Australia 0/0 after 1.0)
+    expect(getMatchResult({ ...base, runs: 0, wickets: 0, legalBalls: 6, overs: '1.0', target: 2, requiredRate: null, inningsComplete: true }, 1))
+      .toEqual({ status: 'defending_win', winner: 'India', margin: 1, unit: 'runs', runsNeeded: null, ballsRemaining: 0, text: 'India won by 1 run' });
+    // All-out loss (target 13, Australia 10/10 at 1.4)
+    expect(getMatchResult({ ...base, runs: 10, wickets: 10, legalBalls: 10, overs: '1.4', target: 13, requiredRate: null, inningsComplete: true }, 2))
+      .toEqual({ status: 'defending_win', winner: 'India', margin: 2, unit: 'runs', runsNeeded: null, ballsRemaining: 0, text: 'India won by 2 runs' });
+    // Chasing win on illegal delivery (F2: target 13, Australia 13/0 at 0.3)
+    expect(getMatchResult({ ...base, runs: 13, wickets: 0, legalBalls: 3, overs: '0.3', target: 13, requiredRate: 0, inningsComplete: true }, 2))
+      .toEqual({ status: 'chasing_win', winner: 'Australia', margin: 10, unit: 'wickets', runsNeeded: 0, ballsRemaining: 9, text: 'Australia won by 10 wickets' });
+    // Chasing win by 1 wicket on final legal ball
+    expect(getMatchResult({ ...base, runs: 13, wickets: 9, legalBalls: 12, overs: '2.0', target: 13, requiredRate: 0, inningsComplete: true }, 2))
+      .toEqual({ status: 'chasing_win', winner: 'Australia', margin: 1, unit: 'wickets', runsNeeded: 0, ballsRemaining: 0, text: 'Australia won by 1 wicket' });
+    // Live chase in progress
+    expect(getMatchResult({ ...base, runs: 12, wickets: 0, legalBalls: 3, overs: '0.3', target: 13, requiredRate: 0.67, inningsComplete: false, cycleComplete: false }, 2))
+      .toEqual({ status: 'in_progress', winner: null, margin: null, unit: null, runsNeeded: 1, ballsRemaining: 9, text: 'Australia needs 1 run from 9 balls' });
+    // First innings in progress
+    expect(getMatchResult({ ...base, innings: 1, runs: 12, wickets: 1, legalBalls: 6, overs: '1.0', target: null, requiredRate: null, inningsComplete: false, cycleComplete: false }, 2))
+      .toMatchObject({ status: 'in_progress', winner: null, runsNeeded: null, ballsRemaining: 6 });
+  });
+
+  it('derives F1 extras, fall of wickets, numbered partnerships, and over totals accurately', () => {
+    expect(computeExtras(firstOver)).toEqual({ none: 0, wide: 1, no_ball: 1, bye: 1, leg_bye: 0 });
+    expect(computeFallOfWickets(firstOver)).toEqual([
+      { seq: 7, wicketNumber: 1, batter: 'A', runs: 10, overs: '0.5' },
+    ]);
+    const partnerships = computePartnerships(firstOver);
+    expect(partnerships).toEqual([
+      { number: 1, innings: 1, batterA: 'A', batterB: 'B', runs: 10, balls: 6, batterARuns: 7, batterBRuns: 0, extras: 3, isActive: false },
+      { number: 2, innings: 1, batterA: 'C', batterB: 'B', runs: 2, balls: 1, batterARuns: 2, batterBRuns: 0, extras: 0, isActive: true },
+    ]);
+    expect(computeOverTotals(firstOver, 2)).toEqual([
+      { over: 1, innings: 1, runs: 12, wickets: 1, legalBalls: 6, complete: true, cumulativeRuns: 12, cumulativeWickets: 1, runRate: 12 },
+    ]);
   });
 });

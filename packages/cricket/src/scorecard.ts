@@ -39,6 +39,246 @@ export interface DeliveryTransition {
   actualOverRuns: number;
 }
 
+export interface MatchResult {
+  status: 'in_progress' | 'innings_complete' | 'chasing_win' | 'defending_win' | 'tie';
+  winner: string | null;
+  margin: number | null;
+  unit: 'runs' | 'wickets' | null;
+  runsNeeded: number | null;
+  ballsRemaining: number | null;
+  text: string;
+}
+
+export interface FallOfWicket {
+  seq: number;
+  wicketNumber: number;
+  batter: string;
+  runs: number;
+  overs: string;
+}
+
+export interface Partnership {
+  number: number;
+  innings: Innings;
+  batterA: string;
+  batterB: string;
+  runs: number;
+  balls: number;
+  batterARuns: number;
+  batterBRuns: number;
+  extras: number;
+  isActive: boolean;
+}
+
+export interface OverTotal {
+  over: number;
+  innings: Innings;
+  runs: number;
+  wickets: number;
+  legalBalls: number;
+  complete: boolean;
+  cumulativeRuns: number;
+  cumulativeWickets: number;
+  runRate: number;
+}
+
+/** Single source of truth for chase status and completed match outcomes. */
+export function getMatchResult(score: Scoreboard, oversLimit: number): MatchResult {
+  const totalLegalBalls = oversLimit * 6;
+  const ballsRemaining = Math.max(0, totalLegalBalls - score.legalBalls);
+  if (score.target === null || score.innings === 1) {
+    return {
+      status: score.inningsComplete ? 'innings_complete' : 'in_progress',
+      winner: null,
+      margin: null,
+      unit: null,
+      runsNeeded: null,
+      ballsRemaining: score.inningsComplete ? 0 : ballsRemaining,
+      text: score.inningsComplete
+        ? `${score.battingTeam} finished on ${score.runs}/${score.wickets} (${score.overs} ov)`
+        : `${score.battingTeam} batting · ${score.runs}/${score.wickets} (${score.overs} ov)`,
+    };
+  }
+  const firstInningsTotal = score.target - 1;
+  if (!score.inningsComplete) {
+    const runsNeeded = Math.max(0, score.target - score.runs);
+    return {
+      status: 'in_progress',
+      winner: null,
+      margin: null,
+      unit: null,
+      runsNeeded,
+      ballsRemaining,
+      text: `${score.battingTeam} needs ${runsNeeded} run${runsNeeded === 1 ? '' : 's'} from ${ballsRemaining} ball${ballsRemaining === 1 ? '' : 's'}`,
+    };
+  }
+  if (score.runs >= score.target) {
+    const wicketsLeft = Math.max(0, 10 - score.wickets);
+    return {
+      status: 'chasing_win',
+      winner: score.battingTeam,
+      margin: wicketsLeft,
+      unit: 'wickets',
+      runsNeeded: 0,
+      ballsRemaining,
+      text: `${score.battingTeam} won by ${wicketsLeft} wicket${wicketsLeft === 1 ? '' : 's'}`,
+    };
+  }
+  if (score.runs === firstInningsTotal) {
+    return {
+      status: 'tie',
+      winner: null,
+      margin: 0,
+      unit: null,
+      runsNeeded: 0,
+      ballsRemaining: 0,
+      text: 'Match tied',
+    };
+  }
+  const runsMargin = firstInningsTotal - score.runs;
+  return {
+    status: 'defending_win',
+    winner: score.bowlingTeam,
+    margin: runsMargin,
+    unit: 'runs',
+    runsNeeded: null,
+    ballsRemaining: 0,
+    text: `${score.bowlingTeam} won by ${runsMargin} run${runsMargin === 1 ? '' : 's'}`,
+  };
+}
+
+type StatsBall = Pick<
+  Ball,
+  | 'seq'
+  | 'innings'
+  | 'overNumber'
+  | 'ballInOver'
+  | 'isLegal'
+  | 'strikerName'
+  | 'nonStrikerName'
+  | 'runsOffBat'
+  | 'extrasRuns'
+  | 'extrasType'
+  | 'totalRuns'
+  | 'isWicket'
+  | 'dismissedBatter'
+>;
+
+export function computeExtras(balls: readonly Pick<Ball, 'extrasType' | 'extrasRuns'>[]): Record<ExtrasType, number> {
+  const extras: Record<ExtrasType, number> = { none: 0, wide: 0, no_ball: 0, bye: 0, leg_bye: 0 };
+  for (const ball of balls) extras[ball.extrasType] += ball.extrasRuns;
+  return extras;
+}
+
+export function computeFallOfWickets(balls: readonly StatsBall[]): FallOfWicket[] {
+  let runs = 0;
+  let wickets = 0;
+  let legalBalls = 0;
+  const falls: FallOfWicket[] = [];
+  for (const ball of balls) {
+    runs += ball.totalRuns;
+    if (ball.isLegal) legalBalls += 1;
+    if (ball.isWicket && ball.dismissedBatter) {
+      wickets += 1;
+      falls.push({
+        seq: ball.seq,
+        wicketNumber: wickets,
+        batter: ball.dismissedBatter,
+        runs,
+        overs: formatOvers(legalBalls),
+      });
+    }
+  }
+  return falls;
+}
+
+export function computePartnerships(balls: readonly StatsBall[], inningsComplete = false): Partnership[] {
+  if (!balls.length) return [];
+  const ordered = [...balls].sort((a, b) => a.seq - b.seq);
+  const partnerships: Partnership[] = [];
+  let current: Partnership | null = null;
+  let count = 0;
+  let lastInnings: Innings | null = null;
+  for (const ball of ordered) {
+    if (!current || current.innings !== ball.innings) {
+      count = lastInnings === ball.innings ? count + 1 : 1;
+      lastInnings = ball.innings;
+      current = {
+        number: count,
+        innings: ball.innings,
+        batterA: ball.strikerName,
+        batterB: ball.nonStrikerName,
+        runs: 0,
+        balls: 0,
+        batterARuns: 0,
+        batterBRuns: 0,
+        extras: 0,
+        isActive: true,
+      };
+      partnerships.push(current);
+    }
+    current.runs += ball.totalRuns;
+    if (ball.extrasType !== 'wide') current.balls += 1;
+    if (ball.strikerName === current.batterA) current.batterARuns += ball.runsOffBat;
+    else if (ball.strikerName === current.batterB) current.batterBRuns += ball.runsOffBat;
+    current.extras += ball.extrasRuns;
+    if (ball.isWicket) {
+      current.isActive = false;
+      current = null;
+    }
+  }
+  if (inningsComplete && current) current.isActive = false;
+  return partnerships;
+}
+
+export function computeOverTotals(balls: readonly StatsBall[], oversLimit: number, inningsComplete = false): OverTotal[] {
+  if (!balls.length) return [];
+  const ordered = [...balls].sort((a, b) => a.seq - b.seq);
+  const overs: OverTotal[] = [];
+  let current: OverTotal | null = null;
+  let cumulativeRuns = 0;
+  let cumulativeWickets = 0;
+  let cumulativeLegalBalls = 0;
+  for (const ball of ordered) {
+    if (!current || current.innings !== ball.innings || current.over !== ball.overNumber) {
+      if (current && current.innings !== ball.innings) {
+        cumulativeRuns = 0;
+        cumulativeWickets = 0;
+        cumulativeLegalBalls = 0;
+      }
+      current = {
+        over: ball.overNumber,
+        innings: ball.innings,
+        runs: 0,
+        wickets: 0,
+        legalBalls: 0,
+        complete: false,
+        cumulativeRuns,
+        cumulativeWickets,
+        runRate: 0,
+      };
+      overs.push(current);
+    }
+    current.runs += ball.totalRuns;
+    if (ball.isWicket) current.wickets += 1;
+    if (ball.isLegal) current.legalBalls += 1;
+    cumulativeRuns += ball.totalRuns;
+    if (ball.isWicket) cumulativeWickets += 1;
+    if (ball.isLegal) cumulativeLegalBalls += 1;
+    current.cumulativeRuns = cumulativeRuns;
+    current.cumulativeWickets = cumulativeWickets;
+    current.runRate = ratio(cumulativeRuns * 6, cumulativeLegalBalls);
+    if (current.legalBalls === 6 || (ball.overNumber === oversLimit && ball.isLegal && ball.ballInOver === 6) || cumulativeWickets === 10) {
+      current.complete = true;
+    }
+  }
+  if (inningsComplete && overs.length) {
+    const last = overs[overs.length - 1]!;
+    last.complete = true;
+  }
+  return overs;
+}
+
 export function formatOvers(legalBalls: number): string {
   return `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`;
 }
