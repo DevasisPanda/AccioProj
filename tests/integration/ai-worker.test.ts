@@ -110,7 +110,7 @@ describe('AI-1 and AI-5 durable worker integration', () => {
       'SELECT match_cycle,innings,through_seq,summary_text,highlights_json FROM innings_summaries WHERE match_id=$1 ORDER BY innings', [matchId]);
     expect(summaries).toHaveLength(2);
     expect(summaries[0]).toMatchObject({ match_cycle: 1, innings: 1, through_seq: '7', summary_text: 'India finished on 9/0 after 1.0 overs.' });
-    expect(summaries[1]).toMatchObject({ match_cycle: 1, innings: 2, through_seq: '9', summary_text: 'Australia finished on 10/0 after 0.2 overs.' });
+    expect(summaries[1]).toMatchObject({ match_cycle: 1, innings: 2, through_seq: '9', summary_text: 'Australia finished on 10/0 after 0.2 overs. Australia won by 10 wickets.' });
     expect(summaries.every((summary) => summary.highlights_json.length === 3)).toBe(true);
     const { rows: events } = await pool.query<{ payload: { summary: Summary } }>("SELECT payload FROM outbox WHERE match_id=$1 AND kind='innings_summary'", [matchId]);
     expect(events).toHaveLength(2);

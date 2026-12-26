@@ -62,7 +62,10 @@ async function stop(child: ChildProcess): Promise<void> {
   if (timer) clearTimeout(timer);
 }
 
-export async function startListener(enableSimulator = false, options?: { syntheticPush?: boolean }): Promise<Listener> {
+export async function startListener(
+  enableSimulator = false,
+  options?: { syntheticPush?: boolean; exposeInstanceId?: boolean; instanceId?: string },
+): Promise<Listener> {
   const database = process.env.TEST_DATABASE_URL;
   if (!database) throw new Error("TEST_DATABASE_URL is required for isolated contract tests");
   const parsedDatabase = new URL(database);
@@ -82,7 +85,8 @@ export async function startListener(enableSimulator = false, options?: { synthet
       NODE_ENV: "test",
       PORT: String(port),
       PUBLIC_ORIGIN: origin,
-      INSTANCE_ID: `contract-${port}`,
+      INSTANCE_ID: options?.instanceId ?? `contract-${port}`,
+      EXPOSE_INSTANCE_ID: options?.exposeInstanceId ? "true" : "false",
       DATABASE_URL: database,
       TEST_DATABASE_URL: database,
       ...(redis ? { REDIS_URL: redis.toString() } : {}),
@@ -100,20 +104,31 @@ export async function startListener(enableSimulator = false, options?: { synthet
     stdio: "ignore",
   });
   const listener = { origin, adminEmail, adminPassword, close: () => stop(child) };
-  let startupFailed = false;
-  child.on("error", () => { startupFailed = true; });
+  const startedAt = performance.now();
+  let lastHealthStatus: number | string = "none";
+  let spawnErrorName = "none";
+  child.on("error", (err) => {
+    spawnErrorName = err?.name || "Error";
+  });
   try {
-    const deadline = performance.now() + 25_000;
-    while (performance.now() < deadline && !startupFailed && child.exitCode === null) {
+    const deadline = startedAt + 25_000;
+    while (performance.now() < deadline && spawnErrorName === "none" && child.exitCode === null) {
       try {
         const health = await request(listener, "/api/health");
+        lastHealthStatus = health.status;
         if (health.status === 200) return listener;
-      } catch {
-        // Listener might be starting or waiting for migrations.
+      } catch (pollErr) {
+        lastHealthStatus = pollErr instanceof Error ? pollErr.name : "fetch_error";
       }
       await new Promise(resolve => setTimeout(resolve, 200));
     }
-    throw new Error("Isolated API did not become ready (check configured stores and startup)");
+    const finalStage = child.exitCode !== null || child.signalCode !== null || spawnErrorName !== "none"
+      ? "exit"
+      : "timeout";
+    const elapsedMs = Math.round(performance.now() - startedAt);
+    throw new Error(
+      `Isolated API did not become ready (stage=${finalStage}, elapsedMs=${elapsedMs}, exitCode=${child.exitCode ?? "null"}, signal=${child.signalCode ?? "null"}, lastHealth=${lastHealthStatus}, spawnError=${spawnErrorName})`,
+    );
   } catch (error) {
     await stop(child);
     throw error;

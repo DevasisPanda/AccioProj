@@ -13,6 +13,27 @@
 
 Proposed future startup is `docker compose up --build` after local configuration. For two nodes use `docker compose --profile scale up --build`. Arrange service profiles or proxy configuration so the second command routes to exactly two upstreams. Keep the legacy `docker-compose up` spelling documented where that frontend is installed. The current handoff contains no Compose file.
 
+### Windows PowerShell `.env` (UTF-8 without BOM)
+
+Docker Compose Bake rejects `.env` files that start with a UTF-8 byte-order mark (BOM). In PowerShell 5.1, `Set-Content -Encoding UTF8` writes a BOM; create or rewrite `.env` without a BOM instead (without overwriting existing credentials):
+
+```powershell
+# Copy from .env.example as UTF-8 without BOM (only if .env does not already exist)
+if (-not (Test-Path .env)) {
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  $text = [System.IO.File]::ReadAllText((Resolve-Path .env.example), $utf8NoBom)
+  [System.IO.File]::WriteAllText((Join-Path (Get-Location) '.env'), $text, $utf8NoBom)
+}
+
+# Verify the first 3 bytes are NOT EF BB BF (UTF-8 BOM)
+$bytes = [System.IO.File]::ReadAllBytes((Resolve-Path .env))
+if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+  Write-Warning "Detected UTF-8 BOM in .env. Strip the BOM or pass `$env:COMPOSE_BAKE='false' for Compose builds."
+}
+```
+
+If an existing `.env` already has a BOM and you do not want to rewrite it in place, run Compose with `$env:COMPOSE_BAKE = 'false'` in that PowerShell session.
+
 ## Environment contract
 
 Names marked prompt preserve the attached instructions. All other names are implementation defaults. Future `.env.example` must contain placeholders and safe public defaults only.

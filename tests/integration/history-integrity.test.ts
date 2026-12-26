@@ -4,7 +4,7 @@ import { appendBall } from '../../apps/server/src/matches/append.js';
 import { HistoryIntegrityError, readBalls, readBallsPage } from '../../apps/server/src/matches/read.js';
 import { withMatchFixture } from './match-fixture.js';
 
-it('BUG-12 reads 257 contiguous deliveries across the 256/257 boundary and pages backwards', async () => {
+it('HTTP-2 DB-1 BUG-12 reads 257 contiguous deliveries across the 256/257 boundary and pages backwards', async () => {
   await withMatchFixture(async (pool, matchId) => {
     for (let i = 0; i < 257; i++) {
       await appendBall(pool, matchId, 'manual', 2000);
@@ -29,7 +29,7 @@ it('BUG-12 reads 257 contiguous deliveries across the 256/257 boundary and pages
   });
 }, 30_000);
 
-it('BUG-12 fails with HistoryIntegrityError and flags reconcileMatchState when a middle row is deleted', async () => {
+it('HTTP-2 DB-1 BUG-12 fails with HistoryIntegrityError and flags reconcileMatchState when a middle row is deleted', async () => {
   await withMatchFixture(async (pool, matchId) => {
     for (let i = 0; i < 10; i++) {
       await appendBall(pool, matchId, 'manual', 2000);

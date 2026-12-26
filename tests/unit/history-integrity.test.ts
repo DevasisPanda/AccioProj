@@ -149,7 +149,7 @@ class MockResponse extends EventEmitter {
   }
 }
 
-describe('BUG-12 readBalls and streamBalls contiguity', () => {
+describe('HTTP-2 DB-1 BUG-12 readBalls and streamBalls contiguity', () => {
   it('reads contiguous 257 deliveries cleanly across the 256/257 page boundary', async () => {
     const rows = Array.from({ length: 257 }, (_, i) => makeBallRow(i + 1));
     const balls = await readBalls(makePool(257, rows), 'demo', 0);

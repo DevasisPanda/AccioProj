@@ -147,7 +147,14 @@ async function main() {
     relayMetrics: () => relay?.getMetrics() ?? null,
   });
   const server = createServer(app);
-  hub = new RoomHub(server, pool, config.publicOrigin, config.nodeEnv !== 'production');
+  hub = new RoomHub(
+    server,
+    pool,
+    config.publicOrigin,
+    config.nodeEnv !== 'production',
+    20_000,
+    { instanceId: config.instanceId, exposeInstanceId: config.exposeInstanceId },
+  );
   relay = beginRelay(
     pool,
     (event) => hub!.broadcast(event),

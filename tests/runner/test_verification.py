@@ -297,7 +297,7 @@ class VerificationTests(unittest.TestCase):
             self.assertEqual("blocked", results[0].status)
             self.assertEqual(3, verifier.calculate_exit(results))
 
-    def test_scale_identity_supports_backend_instances_and_upstream_fallback(self):
+    def test_scale_identity_requires_two_distinct_websocket_backends(self):
         upstreams_ok = {
             "upstreams": [
                 {"origin": "http://127.0.0.1:3000", "initialClients": 25, "finalClients": 25},
@@ -305,8 +305,20 @@ class VerificationTests(unittest.TestCase):
             ],
             "changedUpstreams": 10,
         }
-        self.assertTrue(verifier.assess_scale_identity(upstreams_ok)[0])
+        # Two origins without backend IDs must NOT pass as proven multi-instance evidence.
+        ok_absent, reason_absent = verifier.assess_scale_identity({
+            **upstreams_ok,
+            "instanceHeaderExposed": False,
+            "backendInstances": [],
+            "changedBackendInstances": 0,
+        })
+        self.assertFalse(ok_absent)
+        self.assertIn("Origin-only", reason_absent)
 
+        ok_missing_list, _ = verifier.assess_scale_identity(upstreams_ok)
+        self.assertFalse(ok_missing_list)
+
+        # Two verified WebSocket backend identities pass.
         both_ok = {
             **upstreams_ok,
             "instanceHeaderExposed": True,
@@ -318,27 +330,116 @@ class VerificationTests(unittest.TestCase):
         }
         self.assertTrue(verifier.assess_scale_identity(both_ok)[0])
 
-        # Two origins resolving to a single backend instance must fail verification.
+        # Both origins resolving to a single backend instance must fail verification.
         same_backend = {
             **upstreams_ok,
             "instanceHeaderExposed": True,
             "backendInstances": [{"id": "api-a", "initialClients": 50, "finalClients": 50}],
             "changedBackendInstances": 0,
         }
-        self.assertFalse(verifier.assess_scale_identity(same_backend)[0])
+        ok_same, reason_same = verifier.assess_scale_identity(same_backend)
+        self.assertFalse(ok_same)
+        self.assertIn("single backend instance", reason_same)
 
-        # When X-Krikbuzz-Instance is explicitly not exposed, fall back to distinct origins.
-        unexposed = {
-            **upstreams_ok,
-            "instanceHeaderExposed": False,
-            "backendInstances": [],
-            "changedBackendInstances": 0,
-        }
-        self.assertTrue(verifier.assess_scale_identity(unexposed)[0])
+        # Header exposed on HTTP only (empty WS backendInstances) must fail.
+        empty_ws = {**upstreams_ok, "instanceHeaderExposed": True, "backendInstances": [], "changedBackendInstances": 0}
+        self.assertFalse(verifier.assess_scale_identity(empty_ws)[0])
 
-        # Empty backendInstances without explicit unexposed flag should not pass.
-        ambiguous = {**upstreams_ok, "backendInstances": []}
-        self.assertFalse(verifier.assess_scale_identity(ambiguous)[0])
+        # Partial missing WS IDs must fail even if summary claims 2 backends.
+        partial_ws = {**both_ok, "clients": [{"id": 1, "backendInstances": [None, "api-b"]}]}
+        self.assertFalse(verifier.assess_scale_identity(partial_ws)[0])
+
+    def test_unbound_test_files_detection_and_shared_process_failure_attribution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "package.json").write_text("{}", encoding="utf-8")
+            unit_dir = root / "tests" / "unit"
+            unit_dir.mkdir(parents=True)
+            bound = unit_dir / "sample.test.ts"
+            bound.write_text("it('AI-1 ok', () => {}); it('AI-5 ok', () => {});\n", encoding="utf-8")
+            unbound = unit_dir / "orphan.test.ts"
+            unbound.write_text("it('no gate marker here', () => {});\n", encoding="utf-8")
+            self.assertEqual([unbound], verifier.unbound_test_files(root))
+
+            # Fake vitest cli presence
+            cli = root / "node_modules" / "vitest" / "vitest.mjs"
+            cli.parent.mkdir(parents=True)
+            cli.write_text("// fake\n", encoding="utf-8")
+
+            # Case 1: Two gates share one process; AI-1 passes, AI-5 fails assertion -> AI-1 inconclusive, AI-5 fail, exit 1
+            out1 = root / "out1"
+            out1.mkdir()
+            def fake_exec_one(cmd, timeout, env, cwd):
+                raw_path = Path(next(part.split("=", 1)[1] for part in cmd if part.startswith("--outputFile=")))
+                raw_path.write_text(json.dumps({"testResults": [{"name": str(bound), "assertionResults": [
+                    {"fullName": "AI-1 ok", "status": "passed"},
+                    {"fullName": "AI-5 ok", "status": "failed"},
+                ]}]}), encoding="utf-8")
+                return 1, "sanitized output", 10
+
+            args = verifier.parser().parse_args(["--gate", "AI-1", "--gate", "AI-5"])
+            results1 = [verifier.GateResult("AI-1", "07", "", "local"), verifier.GateResult("AI-5", "07", "", "local")]
+            with patch.object(verifier, "execute", side_effect=fake_exec_one):
+                fault, unattrib = verifier.run_checks(args, root, out1, results1, ["npm"], dict(os.environ))
+            self.assertFalse(fault)
+            self.assertFalse(unattrib)
+            self.assertEqual("inconclusive", results1[0].status)
+            self.assertEqual(0, results1[0].failed)
+            self.assertEqual("fail", results1[1].status)
+            self.assertEqual(1, results1[1].failed)
+            self.assertEqual(1, verifier.calculate_exit(results1, fault, unattrib))
+
+            # Case 2: Shared hook/teardown fails with zero failed assertions -> both inconclusive, unattributed=True, exit 1
+            out2 = root / "out2"
+            out2.mkdir()
+            def fake_exec_hook(cmd, timeout, env, cwd):
+                raw_path = Path(next(part.split("=", 1)[1] for part in cmd if part.startswith("--outputFile=")))
+                raw_path.write_text(json.dumps({"testResults": [{"name": str(bound), "assertionResults": [
+                    {"fullName": "AI-1 ok", "status": "passed"},
+                    {"fullName": "AI-5 ok", "status": "passed"},
+                ]}]}), encoding="utf-8")
+                return 1, "hook failure", 10
+
+            results2 = [verifier.GateResult("AI-1", "07", "", "local"), verifier.GateResult("AI-5", "07", "", "local")]
+            with patch.object(verifier, "execute", side_effect=fake_exec_hook):
+                fault, unattrib = verifier.run_checks(args, root, out2, results2, ["npm"], dict(os.environ))
+            self.assertFalse(fault)
+            self.assertTrue(unattrib)
+            self.assertEqual(["inconclusive", "inconclusive"], [r.status for r in results2])
+            self.assertIn("hook", results2[0].reason)
+            self.assertEqual(1, verifier.calculate_exit(results2, fault, unattrib))
+
+            # Case 3: Skipped case -> inconclusive, exit 3
+            out3 = root / "out3"
+            out3.mkdir()
+            def fake_exec_skip(cmd, timeout, env, cwd):
+                raw_path = Path(next(part.split("=", 1)[1] for part in cmd if part.startswith("--outputFile=")))
+                raw_path.write_text(json.dumps({"testResults": [{"name": str(bound), "assertionResults": [
+                    {"fullName": "AI-1 ok", "status": "skipped"},
+                    {"fullName": "AI-5 ok", "status": "passed"},
+                ]}]}), encoding="utf-8")
+                return 0, "ok", 10
+
+            results3 = [verifier.GateResult("AI-1", "07", "", "local"), verifier.GateResult("AI-5", "07", "", "local")]
+            with patch.object(verifier, "execute", side_effect=fake_exec_skip):
+                fault, unattrib = verifier.run_checks(args, root, out3, results3, ["npm"], dict(os.environ))
+            self.assertEqual(["inconclusive", "pass"], [r.status for r in results3])
+            self.assertEqual(3, verifier.calculate_exit(results3, fault, unattrib))
+
+            # Case 4: Malformed report with nonzero exit -> fault=True, exit 4
+            out4 = root / "out4"
+            out4.mkdir()
+            def fake_exec_bad(cmd, timeout, env, cwd):
+                raw_path = Path(next(part.split("=", 1)[1] for part in cmd if part.startswith("--outputFile=")))
+                raw_path.write_text("{not-json", encoding="utf-8")
+                return 1, "bad", 10
+
+            results4 = [verifier.GateResult("AI-1", "07", "", "local"), verifier.GateResult("AI-5", "07", "", "local")]
+            with patch.object(verifier, "execute", side_effect=fake_exec_bad):
+                fault, unattrib = verifier.run_checks(args, root, out4, results4, ["npm"], dict(os.environ))
+            self.assertTrue(fault)
+            self.assertEqual(["inconclusive", "inconclusive"], [r.status for r in results4])
+            self.assertEqual(4, verifier.calculate_exit(results4, fault, unattrib))
 
 
 if __name__ == "__main__":

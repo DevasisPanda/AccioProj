@@ -106,7 +106,7 @@ function makeSub(id: string, endpoint = `https://fcm.googleapis.com/fcm/send/${i
   return { id, endpoint, p256dh: `p256dh-${id}`, auth: `auth-${id}` };
 }
 
-describe('BUG-07 push SSRF IP validation', () => {
+describe('BONUS-2 BUG-07 push SSRF IP validation', () => {
   it('allows public IPv4 and public IPv6 addresses', () => {
     expect(isBlockedIp('142.250.190.46', 4)).toBe(false);
     expect(isBlockedIp('8.8.8.8', 4)).toBe(false);
@@ -189,7 +189,7 @@ describe('BUG-07 push SSRF IP validation', () => {
   });
 });
 
-describe('BUG-07 sendWicketPush delivery semantics', () => {
+describe('BONUS-2 BUG-07 sendWicketPush delivery semantics', () => {
   it('delivers to public IPv4 and public IPv6 destinations without revocation', async () => {
     const baseTime = 1_700_000_000_000;
     const state: MockState = {

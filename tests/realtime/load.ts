@@ -404,20 +404,44 @@ async function run(): Promise<void> {
       );
     }).length;
     let scaled = true;
+    let scaleMode: "not_requested" | "backend_identity" | "origin_only" | "failed" = "not_requested";
+    let scaleReason = "";
     if (scalePeer) {
       if (instanceHeaderExposed) {
-        scaled = allClientsHaveInstance
+        const distinctIdsOk = allClientsHaveInstance
           && backendInstances.length === 2
           && backendInstances.every(item => item.initialClients === CLIENT_COUNT / 2)
           && changedBackendInstances === DROP_COUNT
           && upstreams.length === 2
           && changedUpstreams === DROP_COUNT;
+        if (distinctIdsOk) {
+          scaled = true;
+          scaleMode = "backend_identity";
+        } else {
+          scaled = false;
+          scaleMode = "failed";
+          if (!allClientsHaveInstance || backendInstances.length === 0) {
+            scaleReason = "One or more WebSocket handshakes lacked X-Krikbuzz-Instance backend identity";
+          } else if (backendInstances.length !== 2) {
+            scaleReason = `Expected 2 distinct WebSocket X-Krikbuzz-Instance backends, observed ${backendInstances.length}`;
+          } else if (!backendInstances.every(item => item.initialClients === CLIENT_COUNT / 2)) {
+            scaleReason = "Initial 50 clients were not split 25/25 across two distinct backend instances";
+          } else if (changedBackendInstances !== DROP_COUNT) {
+            scaleReason = `Expected ${DROP_COUNT} cross-instance backend switches on reconnect, observed ${changedBackendInstances}`;
+          } else {
+            scaleReason = "Load test lacks two distinct origins and 10 cross-origin reconnects";
+          }
+        }
       } else {
-        console.warn("Warning: Target did not expose X-Krikbuzz-Instance header; falling back to origin-based scale check.");
-        scaled = upstreams.length === 2 && changedUpstreams === DROP_COUNT;
+        scaled = false;
+        scaleMode = "origin_only";
+        scaleReason = "Origin-only evidence: X-Krikbuzz-Instance header was absent, so multi-instance backend identity is unverified";
       }
     }
-    report = { ...report, status: scaled ? status : "fail",
+    const scaleStatus = !scalePeer ? "not_applicable" : scaled ? "pass" : "fail";
+    const finalStatus = scaled ? status : "fail";
+    report = { ...report, status: finalStatus,
+      deliveryStatus: status, scaleStatus, scaleMode, scaleReason,
       gates: { "LOAD-1": scaled ? loadStatus : "fail", "LOAD-2": scaled && reconnectPassed ? "pass" : "fail" },
       start, firstEnd, finalStart, end, latencySummary, reconnects,
       upstreams, changedUpstreams, instanceHeaderExposed, backendInstances, changedBackendInstances,
@@ -425,7 +449,8 @@ async function run(): Promise<void> {
         id: client.id, failures: client.failures, upstreams: client.upstreams, backendInstances: client.backendInstances,
       })) };
     await writeFile(join(outputDir, "samples.csv"), csv(liveSamples), "utf8");
-    console.log(`50-client test: ${status}, ${liveSamples.length}/${expectedPairs.length} live samples; max ${latencySummary.maxMs}ms; p99 ${latencySummary.p99Ms}ms; ${reconnects.length}/10 reconnects`);
+    const scaleNote = scalePeer ? `; scale=${scaleStatus} (${scaleMode}${scaleReason ? `: ${scaleReason}` : ""})` : "";
+    console.log(`50-client test: ${finalStatus}, ${liveSamples.length}/${expectedPairs.length} live samples; max ${latencySummary.maxMs}ms; p99 ${latencySummary.p99Ms}ms; ${reconnects.length}/10 reconnects${scaleNote}`);
     if (status !== "pass" || !scaled) process.exitCode = status === "inconclusive" && scaled ? 3 : 1;
   } catch (error) {
     report.reason = error instanceof Error ? error.message : "Realtime test failed";

@@ -47,6 +47,13 @@ function eventFence(event: Event): number {
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+const SAFE_INSTANCE_HEADER = /^[A-Za-z0-9._-]{1,64}$/;
+
+export interface RoomHubInstanceOptions {
+  instanceId: string;
+  exposeInstanceId: boolean;
+}
+
 export class RoomHub {
   private wss = new WebSocketServer({ noServer: true, maxPayload: 1024 });
   private rooms = new Map<string, Set<Peer>>();
@@ -65,7 +72,17 @@ export class RoomHub {
     private origin: string,
     private allowLocal = false,
     heartbeatMs = 20_000,
+    instanceOptions?: RoomHubInstanceOptions,
   ) {
+    if (instanceOptions?.exposeInstanceId) {
+      if (!SAFE_INSTANCE_HEADER.test(instanceOptions.instanceId)) {
+        throw new Error('Invalid INSTANCE_ID for X-Krikbuzz-Instance header');
+      }
+      const instanceId = instanceOptions.instanceId;
+      this.wss.on('headers', (headers) => {
+        headers.push(`X-Krikbuzz-Instance: ${instanceId}`);
+      });
+    }
     this.eventLoopHistogram = monitorEventLoopDelay({ resolution: 20 });
     this.eventLoopHistogram.enable();
     server.on('upgrade', this.upgrade);

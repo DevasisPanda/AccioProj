@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
+import WebSocket from "ws";
 import { demo, jsonObject, loginAdmin, request, startListener, type Listener } from "./harness.js";
 import { SocketObserver } from "./socket.js";
 
@@ -93,4 +94,36 @@ describe("HTTP-3 W01 · real socket delivery", () => {
     expect(matching(a)).toHaveLength(5);
     expect(matching(b)).toHaveLength(5);
   }, 20_000);
+
+  it("SCALE-1 WS-1 omits X-Krikbuzz-Instance by default and sets matching HTTP and WS 101 headers when opted in", async () => {
+    const readUpgradeHeader = (target: Listener) =>
+      new Promise<string | undefined>((resolve, reject) => {
+        const wsUrl = new URL("/ws?matchId=demo", target.origin);
+        wsUrl.protocol = "ws:";
+        const ws = new WebSocket(wsUrl);
+        let seen: string | undefined;
+        ws.once("upgrade", (res) => {
+          const raw = res.headers["x-krikbuzz-instance"];
+          seen = Array.isArray(raw) ? raw[0] : raw;
+        });
+        ws.once("open", () => ws.close());
+        ws.once("close", () => resolve(seen));
+        ws.once("error", reject);
+      });
+
+    // Default-off listener must omit X-Krikbuzz-Instance on both HTTP and WS 101.
+    const defaultHttp = await request(first, "/api/health");
+    expect(defaultHttp.headers.get("x-krikbuzz-instance")).toBeNull();
+    expect(await readUpgradeHeader(first)).toBeUndefined();
+
+    // Opt-in listener must return the exact validated ID on both HTTP and WS 101.
+    const optedIn = await startListener(false, { exposeInstanceId: true, instanceId: "api-probe-1" });
+    try {
+      const httpRes = await request(optedIn, "/api/health");
+      expect(httpRes.headers.get("x-krikbuzz-instance")).toBe("api-probe-1");
+      expect(await readUpgradeHeader(optedIn)).toBe("api-probe-1");
+    } finally {
+      await optedIn.close();
+    }
+  }, 25_000);
 });

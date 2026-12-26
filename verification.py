@@ -140,6 +140,23 @@ def available_bindings(root: Path, gate: str) -> dict[str, list[Path]]:
     return result
 
 
+def unbound_test_files(root: Path) -> list[Path]:
+    """Return runnable test files not bound to any gate marker (excluding BASE_FILES)."""
+    base_resolved = {(root / name).resolve() for name in BASE_FILES}
+    bound: set[Path] = set()
+    for gate in GATES:
+        for files in available_bindings(root, gate).values():
+            for path in files:
+                bound.add(path.resolve())
+    missing: list[Path] = []
+    for suite in SUITES:
+        for path in test_files(root, suite):
+            resolved = path.resolve()
+            if resolved not in base_resolved and resolved not in bound:
+                missing.append(path)
+    return sorted(missing)
+
+
 def select_gates(args: argparse.Namespace, root: Path) -> list[str]:
     if args.profile == "release":
         if args.step or args.gate:
@@ -385,7 +402,11 @@ def expected_live_matrix(report: dict, durable_history: list[dict], reconnects: 
 
 
 def assess_scale_identity(report: dict) -> tuple[bool, str]:
-    """Verify two-node scale traffic using X-Krikbuzz-Instance when exposed, or distinct origins otherwise."""
+    """Verify two-node scale traffic using distinct WebSocket X-Krikbuzz-Instance identities.
+
+    Two distinct origins without WebSocket backend identity headers do not prove
+    multi-instance participation and are rejected explicitly as origin-only evidence.
+    """
     upstreams = report.get("upstreams", [])
     two_upstreams = (
         isinstance(upstreams, list)
@@ -396,25 +417,39 @@ def assess_scale_identity(report: dict) -> tuple[bool, str]:
         and sorted(item["initialClients"] for item in upstreams) == [25, 25]
     )
     instances = report.get("backendInstances")
-    if instances is not None:
-        if not isinstance(instances, list):
-            return False, "Invalid backend instance identity evidence"
-        if len(instances) == 0:
-            if report.get("instanceHeaderExposed") is False and two_upstreams:
-                return True, ""
-            return False, "Load test lacks two-upstream attendance and cross-node reconnect evidence"
-        changed_instances = report.get("changedBackendInstances")
-        if (
-            len(instances) != 2
-            or type(changed_instances) is not int
-            or changed_instances != 10
-            or not all(isinstance(item, dict) and type(item.get("initialClients")) is int for item in instances)
-            or sorted(item["initialClients"] for item in instances) != [25, 25]
-        ):
-            return False, "Load test lacks two distinct backend instances and 10 cross-instance reconnects"
-        return True, ""
+    if not isinstance(instances, list):
+        return False, "Missing WebSocket X-Krikbuzz-Instance backend identity evidence"
+    if len(instances) == 0:
+        if report.get("instanceHeaderExposed") is False and two_upstreams:
+            return False, "Origin-only evidence: X-Krikbuzz-Instance header absent on WebSocket upgrades"
+        if report.get("instanceHeaderExposed") is True:
+            return False, "WebSocket upgrades lacked X-Krikbuzz-Instance identity header"
+        return False, "Load test lacks verified two-instance WebSocket identity evidence"
+    if report.get("allClientsHaveInstance") is False:
+        return False, "One or more WebSocket handshakes lacked X-Krikbuzz-Instance identity"
+    clients = report.get("clients")
+    if isinstance(clients, list) and any(
+        not isinstance(client.get("backendInstances"), list)
+        or not client["backendInstances"]
+        or not client["backendInstances"][0]
+        or not client["backendInstances"][-1]
+        for client in clients
+        if isinstance(client, dict)
+    ):
+        return False, "One or more WebSocket handshakes lacked X-Krikbuzz-Instance identity"
+    changed_instances = report.get("changedBackendInstances")
+    if len(instances) == 1:
+        return False, "Both origins resolved to a single backend instance; expected 2 distinct X-Krikbuzz-Instance identities"
+    if (
+        len(instances) != 2
+        or type(changed_instances) is not int
+        or changed_instances != 10
+        or not all(isinstance(item, dict) and type(item.get("initialClients")) is int for item in instances)
+        or sorted(item["initialClients"] for item in instances) != [25, 25]
+    ):
+        return False, "Load test lacks two distinct backend instances (25/25 initial) and 10 cross-instance reconnects"
     if not two_upstreams:
-        return False, "Load test lacks two-upstream attendance and cross-node reconnect evidence"
+        return False, "Load test lacks two distinct origins (25/25 initial) and 10 cross-origin reconnects"
     return True, ""
 
 
@@ -441,10 +476,11 @@ def git_revision(root: Path) -> str:
     return result.stdout.strip() + ("+dirty" if dirty.stdout.strip() else "")
 
 
-def calculate_exit(results: list[GateResult], runner_fault: bool = False) -> int:
+def calculate_exit(results: list[GateResult], runner_fault: bool = False,
+                   unattributed_failure: bool = False) -> int:
     if runner_fault:
         return 4
-    if any(result.status == "fail" for result in results):
+    if unattributed_failure or any(result.status == "fail" for result in results):
         return 1
     if any(result.status != "pass" for result in results):
         return 3
@@ -699,12 +735,16 @@ def run_realtime(args: argparse.Namespace, root: Path, result_dir: Path,
         result.durationMs = duration
         result.evidencePaths = ["realtime.log", "realtime/report.json", "realtime/samples.csv",
                                 "realtime/reconnects.json", "realtime/expected-pairs.json", "realtime/history.json"]
-        result.reason = "" if status == "pass" else "Attendance, reconnect or timing evidence did not meet the gate"
-        if args.profile == "scale" and status == "pass":
+        if args.profile == "scale":
             scale_ok, scale_reason = assess_scale_identity(report)
             if not scale_ok:
-                result.status = "inconclusive"
-                result.reason = scale_reason
+                result.status = "fail" if status == "fail" else "inconclusive"
+                result.failed = int(result.status == "fail")
+                result.reason = report.get("scaleReason") or scale_reason
+            else:
+                result.reason = "" if status == "pass" else "Attendance, reconnect or timing evidence did not meet the gate"
+        else:
+            result.reason = "" if status == "pass" else "Attendance, reconnect or timing evidence did not meet the gate"
     return code == 124
 
 
@@ -731,9 +771,10 @@ def report_results(run_dir: Path, args: argparse.Namespace, started: str, revisi
 
 
 def run_checks(args: argparse.Namespace, root: Path, result_dir: Path, results: list[GateResult],
-               npm: list[str], environment: dict[str, str]) -> bool:
-    """Execute each suite once. Return whether orchestration itself failed."""
+               npm: list[str], environment: dict[str, str]) -> tuple[bool, bool]:
+    """Execute each suite once. Return (runner_fault, unattributed_suite_failure)."""
     fault = False
+    unattributed_failure = False
     by_gate = {result.id: result for result in results}
     if args.profile == "live":
         if smoke := by_gate.get("HTTP-3"):
@@ -769,7 +810,7 @@ def run_checks(args: argparse.Namespace, root: Path, result_dir: Path, results: 
             if args.fail_fast and outcomes[-1] != "pass":
                 baseline.status = outcomes[-1]
                 baseline.reason = "Foundation command did not complete successfully"
-                return fault
+                return fault, unattributed_failure
         if "fail" in outcomes:
             baseline.status = "fail"
             baseline.reason = "Foundation command failed"
@@ -838,9 +879,9 @@ def run_checks(args: argparse.Namespace, root: Path, result_dir: Path, results: 
             raw.unlink(missing_ok=True)
         if code == 124 or (malformed and code != 0):
             fault = True
+        suite_had_attributed_failure = False
+        per_gate_eval = []
         for gate, files in mapping.items():
-            result = by_gate[gate]
-            result.suite = ",".join(dict.fromkeys(filter(None, (result.suite, suite))))
             matching = [
                 entry for entry in entries
                 if (gate == "BASE-1" and any(Path(entry["file"]).resolve() == file.resolve() for file in files))
@@ -853,25 +894,39 @@ def run_checks(args: argparse.Namespace, root: Path, result_dir: Path, results: 
                     status, reason = "inconclusive", "A required foundation test file did not pass"
             else:
                 status, observed, failed, skipped, reason = evaluate_assertions(matching)
+            if failed:
+                suite_had_attributed_failure = True
+            per_gate_eval.append((gate, status, observed, failed, skipped, reason))
+        if code != 0 and not malformed and not suite_had_attributed_failure:
+            unattributed_failure = True
+        for gate, status, observed, failed, skipped, reason in per_gate_eval:
+            result = by_gate[gate]
+            result.suite = ",".join(dict.fromkeys(filter(None, (result.suite, suite))))
+            if gate != "BASE-1":
                 result.casesExpected += 1
             if malformed:
                 status, reason = "inconclusive", "Missing or malformed test report"
-            elif code != 0:
-                status, reason = "fail", "Suite process failed"
+            elif code != 0 and failed == 0:
+                status = "inconclusive"
+                reason = (
+                    f"Shared {suite} process exited nonzero (another gate failed); this gate had 0 failed assertions"
+                    if suite_had_attributed_failure
+                    else f"Shared {suite} process exited nonzero due to a hook, teardown, or unattributed failure"
+                )
             record_status(result, status, reason)
             result.casesObserved += observed
             result.failed += failed
             result.skipped += skipped
             result.durationMs += duration
             result.evidencePaths = [*(result.evidencePaths or []), log.name]
-        if args.fail_fast and any(by_gate[gate].status != "pass" for gate in mapping):
+        if args.fail_fast and (code != 0 or any(by_gate[gate].status != "pass" for gate in mapping)):
             break
     for result in results:
         if result.status == "not_run" and not result.reason:
             result.reason = "No demonstrated test binding for this gate"
     if not args.fail_fast or all(result.status == "pass" or result.id in ("LOAD-1", "LOAD-2") for result in results):
         fault = run_realtime(args, root, result_dir, results, npm, environment) or fault
-    return fault
+    return fault, unattributed_failure
 
 
 def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
@@ -921,9 +976,13 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
         if args.profile == "release":
             evaluate_release(args, revision, target, results)
             fault = False
-        else:
+            unattributed_failure = False
+        elif args.profile == "live":
             fault = run_checks(args, root, result_dir, results, npm, environment)
-        exit_code = calculate_exit(results, fault)
+            unattributed_failure = False
+        else:
+            fault, unattributed_failure = run_checks(args, root, result_dir, results, npm, environment)
+        exit_code = calculate_exit(results, fault, unattributed_failure)
     except KeyboardInterrupt:
         exit_code = 130
     except (OSError, ValueError, KeyError, TypeError):

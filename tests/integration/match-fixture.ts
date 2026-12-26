@@ -47,6 +47,7 @@ export async function withMatchFixture(
           await client.query('DELETE FROM jobs WHERE match_id=$1', [matchId]);
           await client.query('DELETE FROM outbox WHERE match_id=$1', [matchId]);
           await client.query('DELETE FROM innings_summaries WHERE match_id=$1', [matchId]);
+          await client.query('DELETE FROM chat_messages WHERE match_id=$1', [matchId]);
           await client.query('DELETE FROM predictions WHERE match_id=$1', [matchId]);
           await client.query('DELETE FROM push_subscriptions WHERE match_id=$1', [matchId]);
           await client.query('DELETE FROM balls WHERE match_id=$1', [matchId]);
