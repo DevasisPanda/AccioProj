@@ -2,7 +2,7 @@
 
 Krikbuzz Live is a real-time, mobile-first cricket match centre engineered for Indian cricket fans. It pairs a continuously simulated cricket match with durable PostgreSQL sequencing, gapless WebSocket replay, Redis-backed multi-instance fan-out, atomic over predictions, moderated fan chat, grounded AI Q&A/commentary/summaries, grounded SVG cricket visualizations, Light/Dark/System theming, offline scorecard recovery, Web Push wicket alerts, and voice-enabled match questions.
 
-> **Engineering status:** All 13 defects identified in the [release review](docs/evidence/release-review.md) have been fixed and covered by regression tests (`72/72` unit tests, `24/24` Python runner tests, `11/11` Chromium regression/visual/accessibility tests, **`5/5` real Groq `AI-4` provider tests**, strict TypeScript, ESLint, and production Vite build all passing). Live PostgreSQL/Redis integration, contract, two-node Compose, and 50-client realtime gates are ready to rerun once Docker Desktop is started. Physical-device (`BONUS-2`/`BONUS-3`) and public HTTPS/WSS (`REL-1`/`RUN-1`) checks remain explicitly blocked pending devices and hosting. See [FINAL_REPORT.md](docs/improvements/FINAL_REPORT.md).
+> **Engineering status:** All 13 defects identified in the [release review](docs/evidence/release-review.md) have been fixed and covered by regression tests (`73/73` unit tests, `24/24` Python runner tests, `11/11` Chromium regression/visual/accessibility tests, **`5/5` real Groq `AI-4` provider tests**, strict TypeScript, ESLint, and production Vite build all passing). Live PostgreSQL/Redis integration, contract, two-node Compose, and 50-client realtime gates are ready to rerun once Docker Desktop is started. Physical-device (`BONUS-2`/`BONUS-3`) and public HTTPS/WSS (`REL-1`/`RUN-1`) checks remain explicitly blocked pending devices and hosting. See [FINAL_REPORT.md](docs/improvements/FINAL_REPORT.md).
 
 ## Feature Highlights
 
@@ -204,7 +204,7 @@ npm run test:providers
 | Suite / Benchmark | Result | Scope |
 | --- | --- | --- |
 | `npm run check` (`tsc` + `eslint`) | **Pass** (0 errors) | Current revision |
-| `npm run test:unit` | **72/72 pass** (8 files) | Current revision (up from 30) |
+| `npm run test:unit` | **73/73 pass** (8 files) | Current revision (up from 30) |
 | `npm run test:runner` | **24/24 pass** | Current revision (up from 21) |
 | `npm run build` | **Pass** (`390.57 kB` JS / `114.23 kB` gzip, `48.00 kB` CSS, `sw.js` `2.35 kB`) | Current revision |
 | `tests/e2e/regressions.spec.ts` | **11/11 pass** (Light & Dark Axe WCAG 2A/2AA clean, 320–1920 px overflow-free) | Current revision (built `dist` + mocked WS/API) |

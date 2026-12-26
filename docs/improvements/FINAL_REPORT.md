@@ -99,7 +99,7 @@ All 13 confirmed defects from `docs/evidence/release-review.md` (8 P1, 5 P2) plu
 | Suite | Baseline | After | Status |
 | --- | --- | --- | --- |
 | `npm run check` (`tsc` + `eslint`) | Pass | Pass (0 errors) | Verified |
-| `npm run test:unit` | 30 pass | **72 pass** (8 files) | Verified |
+| `npm run test:unit` | 30 pass | **73 pass** (8 files) | Verified |
 | `npm run test:runner` | 21 pass | **24 pass** | Verified |
 | `npm run build` | Pass (342 kB JS) | **Pass** (390.57 kB JS / 114.23 kB gzip, 48 kB CSS, `sw.js` 2.35 kB) | Verified |
 | `tests/e2e/regressions.spec.ts` | N/A | **11 pass** (15.9s, Light+Dark Axe clean, 11 widths) | Verified |
@@ -144,7 +144,7 @@ New/expanded suites:
 
 ## 16. Required Credentials or External Services
 
-- **AI-4 (verified locally):** Verified 5/5 (`npm run test:providers`, 1.98 s) and 10/10 expanded live checks with Groq `qwen/qwen3.8-27b` (key stored strictly in git-ignored `.env`; `AI_MINUTE_BUDGET=20`, `AI_DAILY_BUDGET=1000`, `LLM_MODE=degraded` for idle safety — flip `LLM_MODE=real` for live continuous traffic).
+- **AI-4 (verified locally):** Verified 5/5 (`npm run test:providers`, 1.49 s post-compaction) and 20-over live audit with Groq `qwen/qwen3.8-27b` (`100 RPD / 8,000 TPM`; key stored strictly in git-ignored `.env`; `LLM_MODE=degraded` for idle safety — lower `AI_DAILY_BUDGET` or upgrade Groq tier before continuous `LLM_MODE=real` ticking; see [docs/evidence/ai.md](../evidence/ai.md)).
 - **BONUS-2:** Supported physical phone/browser with real push service endpoint + configured VAPID keys.
 - **BONUS-3:** Supported browser/device with microphone permission and native speech recognition/synthesis.
 - **REL-1 / RUN-1:** Always-on HTTPS/WSS hosting with persistent PostgreSQL 16 and Redis 7.
@@ -203,7 +203,7 @@ npm run test:providers
 
 - [x] All 13 reproduced defects fixed with regression tests (unit/UI/YAML verified).
 - [x] Mandatory API contract (H01–H10, W01) preserved unchanged.
-- [x] `npm run check`, `npm run test:unit` (72/72), `npm run test:runner` (24/24), `npm run build`, and `regressions.spec.ts` (11/11) pass.
+- [x] `npm run check`, `npm run test:unit` (73/73), `npm run test:runner` (24/24), `npm run build`, and `regressions.spec.ts` (11/11) pass.
 - [x] Screenshots captured and visually inspected across desktop, mobile, dark mode, charts, scorecard, and `812×375` landscape.
 - [x] `README.md`, 10 Mermaid diagrams, walkthrough answers, and `docs/improvements/*` updated accurately.
 - [ ] Live PostgreSQL/Redis/Compose/50-client/capacity reruns (start Docker Desktop).

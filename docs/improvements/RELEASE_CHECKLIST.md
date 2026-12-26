@@ -5,7 +5,7 @@
 - [x] All 13 defects (BUG-01..BUG-13) fixed with regression tests (unit/UI/YAML verified).
 - [x] Mandatory API contract (H01–H10, W01) preserved unchanged.
 - [x] `npm run check` passes (strict TypeScript + ESLint).
-- [x] `npm run test:unit` passes (**72/72** across 8 files).
+- [x] `npm run test:unit` passes (**73/73** across 8 files).
 - [x] `npm run test:runner` passes (**24/24**).
 - [x] `npm run build` passes (`dist/sw.js` excludes `/api/*`, includes `/theme-init.js`).
 - [x] `tests/e2e/regressions.spec.ts` passes (**11/11**, Light/Dark Axe WCAG 2A/2AA clean, 320–1920 px overflow-free).

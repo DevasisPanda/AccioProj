@@ -172,6 +172,46 @@ describe('AI-2 and AI-3 match grounding', () => {
     expect(fetch).toHaveBeenCalledOnce();
   });
 
+  it('returns distinct English and Hinglish answers for supported UI chips and paraphrases', async () => {
+    const chaseSheet = structuredClone(sheet);
+    chaseSheet.visibleInnings = 2;
+    chaseSheet.oversLimit = 20;
+    chaseSheet.innings.push({
+      innings: 2,
+      scoreboard: {
+        ...score, innings: 2, throughSeq: 12, battingTeam: 'Australia', bowlingTeam: 'India',
+        runs: 10, wickets: 0, legalBalls: 6, overs: '1.0', crr: 10, target: 13, requiredRate: 0.16,
+      },
+      extras: { none: 0, wide: 0, no_ball: 0, bye: 0, leg_bye: 0 },
+      overTotals: [{ over: 1, runs: 10, complete: true, wickets: 0, legalBalls: 6 }],
+      falls: [],
+      recent: [],
+    });
+    expect(await answerFromFacts(chaseSheet, 'What is the target and required rate?', degraded))
+      .toBe('The target is 13 runs. Australia needs 3 runs from 114 balls, with a required run rate of 0.16.');
+    expect(await answerFromFacts(chaseSheet, 'How many balls remain?', degraded))
+      .toBe('The target is 13 runs. Australia needs 3 runs from 114 balls.');
+    expect(await answerFromFacts(chaseSheet, 'Top scorer and weather?', degraded)).toBe(REFUSAL);
+    // Keep LLM prompt compact and omit private/unneeded leaderboard userIds
+    const spy = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const sentBody = String(init?.body ?? '');
+      expect(sentBody).not.toContain('u-private');
+      expect(sentBody.length).toBeLessThan(1500);
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({
+          intent: 'chase',
+          factIds: ['innings/2/scoreboard/target', 'innings/2/scoreboard/runs', 'innings/2/scoreboard/legalBalls', 'innings/2/scoreboard/requiredRate'],
+          variant: 1,
+        }) } }],
+      }), { headers: { 'Content-Type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', spy);
+    const withLeader = { ...chaseSheet, leaderboard: [{ userId: 'u-private', name: 'Fan', points: 10, predictionsCount: 1, exactHits: 1 }] };
+    expect(await answerFromFacts(withLeader, 'What is the target and required rate?', real))
+      .toBe('Chasing 13, Australia needs 3 runs from 114 balls (RRR 0.16).');
+    expect(spy).toHaveBeenCalledOnce();
+  });
+
   it('reports ties rather than dropping one leader', async () => {
     const tied = structuredClone(sheet);
     tied.innings[0]!.scoreboard.batters[2]!.runs = 7;

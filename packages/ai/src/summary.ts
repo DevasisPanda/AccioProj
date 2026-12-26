@@ -100,7 +100,22 @@ export async function summarizeInnings(
       config,
       'summary',
       'Choose exactly three distinct highlight IDs from the grounded list. Return {"highlightIds":["...","...","..."]}.',
-      { facts, allowedHighlights: candidates, summaryText },
+      {
+        innings: facts.innings,
+        score: {
+          battingTeam: score.battingTeam,
+          bowlingTeam: score.bowlingTeam,
+          runs: score.runs,
+          wickets: score.wickets,
+          overs: score.overs,
+          legalBalls: score.legalBalls,
+          target: score.target,
+          inningsComplete: score.inningsComplete,
+          cycleComplete: score.cycleComplete,
+        },
+        allowedHighlights: candidates,
+        summaryText,
+      },
     ),
   );
   if (response.success && new Set(response.data.highlightIds).size === 3) {

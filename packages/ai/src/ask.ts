@@ -237,9 +237,16 @@ function formatOverSummary(innings: InningsFacts, entry: InningsFacts['overTotal
   );
 }
 
+const SAFE_CHASE_COMPOUND = /\b(?:target and (?:the )?(?:required(?: run)? rate|rrr)|(?:required(?: run)? rate|rrr) and (?:the )?target|runs and balls (?:remaining|left|needed))\b/g;
+
 export function resolveQuestion(sheet: MatchFacts, question: string): AnswerPlan | null {
   const q = normal(question);
-  if (!q || unsupported.test(q) || /\band\b/.test(q)) return null;
+  if (!q || unsupported.test(q)) return null;
+  if (/\band\b/.test(q)) {
+    // Allow only narrow, grounded chase compound phrases (e.g. "target and required rate").
+    const stripped = q.replace(SAFE_CHASE_COMPOUND, '');
+    if (stripped === q || /\band\b/.test(stripped)) return null;
+  }
   if (hasInvalidInnings(q)) return null;
 
   const first = /\b(?:first innings?|innings? 1|1st innings?|pehli innings?|pahli innings?)\b/.test(q);
@@ -518,14 +525,37 @@ export function resolveQuestion(sheet: MatchFacts, question: string): AnswerPlan
   }
 
   // 6. Chase / target / required run rate / balls remaining (with Hindi/Hinglish)
-  if (/\b(?:runs needed|required runs|need to win|need in|runs are needed|target|required rate|required run rate|rrr|jeetne ke liye|kitne run chahiye|kitni ball bachi|balls? remaining|balls? left|target kya hai)\b/.test(q)) {
+  if (/\b(?:runs needed|required runs|need to win|need in|runs are needed|target|required rate|required run rate|rrr|jeetne ke liye|kitne run chahiye|kitni ball bachi|balls? remain(?:ing)?|balls? left|target kya hai)\b/.test(q)) {
     const chase = sheet.innings.find((innings) => innings.innings === 2);
     const target = chase?.scoreboard.target;
     if (!chase || target === null || target === undefined) {
       return plan('chase', [], 'The chase has not begun.', 'No target is being chased yet.');
     }
     const result = getMatchResult(chase.scoreboard, sheet.oversLimit);
-    if (/\b(?:required (?:run )?rate|rrr)\b/.test(q)) {
+    const wantsTarget = /\btarget\b/.test(q);
+    const wantsRate = /\b(?:required (?:run )?rate|rrr)\b/.test(q);
+    if (wantsTarget && wantsRate) {
+      if (chase.scoreboard.inningsComplete || chase.scoreboard.requiredRate === null) {
+        return plan(
+          'chase',
+          [factId(chase, 'scoreboard/target'), factId(chase, 'scoreboard/runs'), factId(chase, 'scoreboard/wickets')],
+          `The target was ${target} runs. ${result.text}. There is no required run rate because the chase is over.`,
+          `${result.text}. The chase target was ${target} runs, and no required rate applies.`,
+        );
+      }
+      return plan(
+        'chase',
+        [
+          factId(chase, 'scoreboard/target'),
+          factId(chase, 'scoreboard/runs'),
+          factId(chase, 'scoreboard/legalBalls'),
+          factId(chase, 'scoreboard/requiredRate'),
+        ],
+        `The target is ${target} runs. ${result.text}, with a required run rate of ${chase.scoreboard.requiredRate}.`,
+        `Chasing ${target}, ${result.text} (RRR ${chase.scoreboard.requiredRate}).`,
+      );
+    }
+    if (wantsRate) {
       if (chase.scoreboard.inningsComplete || chase.scoreboard.requiredRate === null) {
         return plan(
           'required_rate',
@@ -726,7 +756,18 @@ export async function answerFromFacts(sheet: MatchFacts, question: string, confi
     config,
     'ask',
     'Choose exactly the intended intent and select all and only its grounded fact identifiers, with variant 0 or 1. Return {"intent":"...","factIds":["..."],"variant":0}.',
-    { question, factSheet: sheet, allowed: { intent: answer.intent, factIds: answer.factIds, phraseVariants: answer.variants } },
+    {
+      question,
+      match: {
+        teamA: sheet.teamA,
+        teamB: sheet.teamB,
+        matchCycle: sheet.matchCycle,
+        visibleInnings: sheet.visibleInnings,
+        oversLimit: sheet.oversLimit,
+        throughSeq: sheet.throughSeq,
+      },
+      allowed: { intent: answer.intent, factIds: answer.factIds, phraseVariants: answer.variants },
+    },
   ));
   if (
     result.success

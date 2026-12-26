@@ -16,7 +16,7 @@ Last updated: 2026-12-26 (all authorized local code phases complete).
 | Command | Result | Details |
 | --- | --- | --- |
 | `npm run check` | **Pass** | `tsc -p tsconfig.json --noEmit && eslint .` exited 0 |
-| `npm run test:unit` | **Pass** | 8 files, **72/72** tests passed (baseline was 30) |
+| `npm run test:unit` | **Pass** | 8 files, **73/73** tests passed (baseline was 30) |
 | `npm run test:runner` | **Pass** | **24/24** Python runner tests passed (baseline was 21) |
 | `npm run build` | **Pass** | `dist/index.html` 0.80 kB, `dist/sw.js` 2.35 kB (precaches `/theme-init.js`, no `/api/`), CSS 48.00 kB (10.27 kB gzip), JS 390.57 kB (114.23 kB gzip) |
 | `npx playwright test tests/e2e/regressions.spec.ts --reporter=list` | **Pass** | **11/11** passed in 15.9s (BUG-04..06, 08..11, Light/Dark Axe clean, 320–1920 px overflow-free) |
