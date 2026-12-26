@@ -2,7 +2,7 @@
 
 Krikbuzz Live is a real-time, mobile-first cricket match centre engineered for Indian cricket fans. It pairs a continuously simulated cricket match with durable PostgreSQL sequencing, gapless WebSocket replay, Redis-backed multi-instance fan-out, atomic over predictions, moderated fan chat, grounded AI Q&A/commentary/summaries, grounded SVG cricket visualizations, Light/Dark/System theming, offline scorecard recovery, Web Push wicket alerts, and voice-enabled match questions.
 
-> **Engineering status:** All 13 defects identified in the [release review](docs/evidence/release-review.md) have been fixed and covered by regression tests (`73/73` unit tests, `24/24` Python runner tests, `11/11` Chromium regression/visual/accessibility tests, **`5/5` real Groq `AI-4` provider tests**, strict TypeScript, ESLint, and production Vite build all passing). Live PostgreSQL/Redis integration, contract, two-node Compose, and 50-client realtime gates are ready to rerun once Docker Desktop is started. Physical-device (`BONUS-2`/`BONUS-3`) and public HTTPS/WSS (`REL-1`/`RUN-1`) checks remain explicitly blocked pending devices and hosting. See [FINAL_REPORT.md](docs/improvements/FINAL_REPORT.md).
+> **Engineering status:** All 13 original defects ([release review](docs/evidence/release-review.md)) and closeout items R1–R8 ([closeout review](docs/improvements/CLOSEOUT_REVIEW.md)) are fixed and locally verified in `LLM_MODE=degraded`: `88/88` unit, `19/19` integration, `18/18` contract, `25/25` Python runner, `27/27` Chromium E2E (×2 runs), `31/31` local verification gates, `LOAD-1`/`LOAD-2` across single, balanced, and two-node `scale` (`backend_identity`, `25/25`, 10/10 switches), and `100`–`1,000` client capacity sweeps all pass. Current-revision `AI-4` (prior Groq 5/5 in [docs/evidence/ai.md](docs/evidence/ai.md) is historical), physical-device (`BONUS-2`/`BONUS-3`), and public HTTPS/WSS (`REL-1`/`RUN-1`) checks remain unverified pending authorized provider, device, and hosting runs. See [FINAL_REPORT.md](docs/improvements/FINAL_REPORT.md).
 
 ## Feature Highlights
 
@@ -203,12 +203,16 @@ npm run test:providers
 
 | Suite / Benchmark | Result | Scope |
 | --- | --- | --- |
-| `npm run check` (`tsc` + `eslint`) | **Pass** (0 errors) | Current revision |
-| `npm run test:unit` | **73/73 pass** (8 files) | Current revision (up from 30) |
-| `npm run test:runner` | **24/24 pass** | Current revision (up from 21) |
-| `npm run build` | **Pass** (`390.57 kB` JS / `114.23 kB` gzip, `48.00 kB` CSS, `sw.js` `2.35 kB`) | Current revision |
-| `tests/e2e/regressions.spec.ts` | **11/11 pass** (Light & Dark Axe WCAG 2A/2AA clean, 320–1920 px overflow-free) | Current revision (built `dist` + mocked WS/API) |
-| 50-client realtime (`127.0.0.1:8081`) | **2,280/2,280 pairs**, 0 missing, 0 dup, median 31 ms, p95 64 ms, p99 86 ms, max 218 ms, max ball gap 2,107 ms, 10/10 reconnects (15 s) | Historical baseline (`9d86801`) — rerun pending Docker |
+| `npm run check` (`tsc` + `eslint`) | **Pass** (0 errors) | Post R1–R8 |
+| `npm run build` | **Pass** (`399.47 kB` JS / `116.69 kB` gzip, `48.00 kB` CSS, `sw.js` `2.35 kB`) | Post R1–R8 |
+| `npm run test:runner` | **25/25 pass** (`unbound_test_files: []`) | Post R1–R8 |
+| `npm run test:unit` | **88/88 pass** (8 files) | Post R1–R8 |
+| `npm run test:integration` | **19/19 pass** (7 files, real PG 16 + Redis 7, `0` leaked rows) | Post R1–R8 |
+| `npm run test:contract` | **18/18 pass** (5 files, incl. `/scorecard`, R3/R7 Ask, WS 101 ID) | Post R1–R8 |
+| `npm run test:e2e` | **27/27 pass × 2 runs** (1.0 m / 57.0 s) | Post R1–R8 |
+| Local verification gates | **31/31 pass** (`SIM-1` max gap 2,152 ms) | Post R1–R8 (`LLM_MODE=degraded`) |
+| 50-client `LOAD-1` / `LOAD-2` (`18080` single / `18081` balanced / `18301`+`18302` scale) | **All pass**: `2,280/2,280`, `0/0` missing/dup, scale `backend_identity` `25/25` & 10/10 switches, p99 `77` / `134` / `63 ms`, max `80` / `135` / `78 ms` | Isolated QA Compose (`kbcheck-e3556c3`) |
+| Capacity sweep (`18081`, 20 s) | `100`–`1,000` clients **all pass** (0 errors/missing/dup/ooo; 1,000 clients p99 `338 ms`, max `368 ms`) | Isolated QA Compose (`kbcheck-e3556c3`) |
 
 ## Deployment Readiness
 
@@ -218,7 +222,7 @@ npm run test:providers
 
 ## Known Limitations & External Blockers
 
-- **Docker/PostgreSQL/Redis:** Stopped in the current local execution environment, so fresh live reruns of integration, contract, full-stack E2E, Compose, and 50-client/capacity benchmarks await starting Docker Desktop.
+- **AI-4 (current revision):** Prior Groq `qwen/qwen3.8-27b` 5/5 result in [docs/evidence/ai.md](docs/evidence/ai.md) is **historical** and was not renewed during the local `LLM_MODE=degraded` closeout pass.
 - **BONUS-2 / BONUS-3 (physical devices):** Live phone Web Push delivery and real microphone/speech readback require supported physical devices.
 - **REL-1 / RUN-1 (public link):** Authorized HTTPS/WSS deployment URL required for public verification.
 - **100,000-fan capacity:** Discussed analytically with measured payload sizes in [docs/walkthrough.md](docs/walkthrough.md); not claimed without distributed load testing.

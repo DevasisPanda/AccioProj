@@ -99,16 +99,17 @@ All 13 confirmed defects from `docs/evidence/release-review.md` (8 P1, 5 P2) plu
 | Suite | Baseline | After | Status |
 | --- | --- | --- | --- |
 | `npm run check` (`tsc` + `eslint`) | Pass | Pass (0 errors) | Verified |
-| `npm run test:unit` | 30 pass | **73 pass** (8 files) | Verified |
-| `npm run test:runner` | 21 pass | **24 pass** | Verified |
-| `npm run build` | Pass (342 kB JS) | **Pass** (390.57 kB JS / 114.23 kB gzip, 48 kB CSS, `sw.js` 2.35 kB) | Verified |
-| `tests/e2e/regressions.spec.ts` | N/A | **11 pass** (15.9s, Light+Dark Axe clean, 11 widths) | Verified |
-| `docker compose --profile scale config -q` | N/A | Exit 0 | Verified |
-| `python verification.py --list` | `LOAD-1/2 planned` | `LOAD-1/2 realtime` | Verified |
-| `npm run test:integration` | 13 pass (historical `9d86801`) | New suites added (`history-integrity`, `redis-recovery`, `FOR SHARE`) | Pending Docker |
-| `npm run test:contract` | 16 pass (historical `9d86801`) | Unchanged contract + new routes ready | Pending Docker |
-| `tests/e2e/match.spec.ts` & `capabilities.spec.ts` | 11 pass (historical `9d86801`) | All selectors preserved | Pending Docker |
-| `npm run test:providers` | Blocked | **5/5 pass** (1.98 s, Groq `qwen/qwen3.8-27b`) | Verified (`docs/evidence/ai.md`) |
+| `npm run test:unit` | 30 pass | **88 pass** (8 files) | Verified |
+| `npm run test:runner` | 21 pass | **25 pass** (`unbound_test_files: []`) | Verified |
+| `npm run build` | Pass (342 kB JS) | **Pass** (399.47 kB JS / 116.69 kB gzip, 48 kB CSS, `sw.js` 2.35 kB) | Verified |
+| `tests/e2e/regressions.spec.ts` | N/A | **16 pass** (part of 27/27 `test:e2e` × 2) | Verified |
+| `npm run test:integration` | 13 pass (historical) | **19 pass** (7 files, `0` leaked fixture rows, real Redis 7 budget + reconnect) | Verified |
+| `npm run test:contract` | 16 pass (historical) | **18 pass** (5 files, incl. `/scorecard`, R3/R7 Ask, WS 101 ID) | Verified |
+| `npm run test:e2e` | 11 pass (historical) | **27/27 pass × 2 runs** (1.0 m / 57.0 s) + `match.spec.ts` 6/6 | Verified |
+| Local gate selection | 21/31 (review `e3556c3`) | **31/31 pass** (`exit 0`, run `20261226T162758-8677ad31`) | Verified |
+| `LOAD-1` / `LOAD-2` (single / balanced / scale) | Scale failed (missing WS ID) | **All 3 pass** (2,280/2,280, scale `backend_identity` `25/25` & 10/10 switches) | Verified |
+| Capacity (`100`–`1,000`, 20 s) | Pass | **All 4 pass** (`1000` clients: `10,000/10,000`, p99 `338 ms`, max `368 ms`) | Verified |
+| `npm run test:providers` | Blocked | Historical Groq 5/5 (`e3556c3`); **not renewed** in `LLM_MODE=degraded` pass | Historical / Unrenewed |
 
 ## 12. Before-and-After Screenshots
 
@@ -144,7 +145,7 @@ New/expanded suites:
 
 ## 16. Required Credentials or External Services
 
-- **AI-4 (verified locally):** Verified 5/5 (`npm run test:providers`, 1.49 s post-compaction) and 20-over live audit with Groq `qwen/qwen3.8-27b` (`100 RPD / 8,000 TPM`; key stored strictly in git-ignored `.env`; `LLM_MODE=degraded` for idle safety — lower `AI_DAILY_BUDGET` or upgrade Groq tier before continuous `LLM_MODE=real` ticking; see [docs/evidence/ai.md](../evidence/ai.md)).
+- **AI-4 (historical only — not renewed):** Prior Groq `qwen/qwen3.8-27b` 5/5 result from `e3556c3` is recorded in [docs/evidence/ai.md](../evidence/ai.md); this closeout pass ran strictly with `LLM_MODE=degraded` and provider doubles.
 - **BONUS-2:** Supported physical phone/browser with real push service endpoint + configured VAPID keys.
 - **BONUS-3:** Supported browser/device with microphone permission and native speech recognition/synthesis.
 - **REL-1 / RUN-1:** Always-on HTTPS/WSS hosting with persistent PostgreSQL 16 and Redis 7.
@@ -201,12 +202,10 @@ npm run test:providers
 
 ## 21. Final Acceptance Checklist
 
-- [x] All 13 reproduced defects fixed with regression tests (unit/UI/YAML verified).
+- [x] All 13 original defects and closeout items R1–R8 fixed with regression tests.
 - [x] Mandatory API contract (H01–H10, W01) preserved unchanged.
-- [x] `npm run check`, `npm run test:unit` (73/73), `npm run test:runner` (24/24), `npm run build`, and `regressions.spec.ts` (11/11) pass.
-- [x] Screenshots captured and visually inspected across desktop, mobile, dark mode, charts, scorecard, and `812×375` landscape.
-- [x] `README.md`, 10 Mermaid diagrams, walkthrough answers, and `docs/improvements/*` updated accurately.
-- [ ] Live PostgreSQL/Redis/Compose/50-client/capacity reruns (start Docker Desktop).
-- [x] Real AI provider `AI-4` check (verified 5/5 with Groq `qwen/qwen3.8-27b`).
+- [x] `npm run check`, `npm run build`, `npm run test:runner` (25/25), `npm test` (88/88 unit, 19/19 integration, 18/18 contract), `npm run test:e2e` (27/27 × 2), and 31/31 local gates pass.
+- [x] `LOAD-1`/`LOAD-2` pass on single (`18080`), balanced (`18081`), and two-node `scale` (`18301`+`18302`, `backend_identity`, `25/25`, 10/10 switches), plus capacity `100`–`1,000`.
+- [ ] Current-revision real AI provider `AI-4` check (prior Groq 5/5 is historical; not renewed in `LLM_MODE=degraded` pass).
 - [ ] Physical device `BONUS-2` / `BONUS-3` checks (requires device).
 - [ ] Public HTTPS/WSS `REL-1` / `RUN-1` check (requires authorized hosting).
