@@ -28,9 +28,44 @@ describe("BASE-1 configuration", () => {
 
   it("permits explicit single-node Redis fallback but refuses it in scale mode", () => {
     const fallback = { ...base, REDIS_ENABLED: "false", REDIS_URL: undefined };
-    expect(loadConfig(fallback)).toMatchObject({ redisEnabled: false });
+    expect(loadConfig(fallback)).toMatchObject({ redisEnabled: false, scaleMode: false });
     expect(() => loadConfig(fallback, { scale: true })).toThrow(/REDIS_ENABLED/);
+    expect(() => loadConfig({ ...fallback, SCALE_MODE: "true" })).toThrow(/REDIS_ENABLED/);
+    expect(loadConfig({ ...base, SCALE_MODE: "true" })).toMatchObject({ scaleMode: true, redisEnabled: true });
     expect(() => loadConfig({ ...base, REDIS_URL: undefined })).toThrow(/REDIS_URL/);
+  });
+
+  it("validates trust proxy, instance header exposure, and AI budget defaults", () => {
+    expect(loadConfig(base)).toMatchObject({
+      trustProxy: false,
+      exposeInstanceId: false,
+      aiDailyBudget: 5000,
+      aiMinuteBudget: 60,
+    });
+    expect(loadConfig({ ...base, TRUST_PROXY: "true" }).trustProxy).toBe(true);
+    expect(loadConfig({ ...base, TRUST_PROXY: "false" }).trustProxy).toBe(false);
+    expect(loadConfig({ ...base, TRUST_PROXY: "0" }).trustProxy).toBe(0);
+    expect(loadConfig({ ...base, TRUST_PROXY: "1" }).trustProxy).toBe(1);
+    expect(loadConfig({ ...base, TRUST_PROXY: "10" }).trustProxy).toBe(10);
+    expect(loadConfig({ ...base, TRUST_PROXY: "10.0.0.0/8" }).trustProxy).toBe("10.0.0.0/8");
+    expect(() => loadConfig({ ...base, TRUST_PROXY: "11" })).toThrow(/TRUST_PROXY/);
+
+    expect(loadConfig({ ...base, EXPOSE_INSTANCE_ID: "true" }).exposeInstanceId).toBe(true);
+    expect(() => loadConfig({ ...base, EXPOSE_INSTANCE_ID: "yes" })).toThrow(/EXPOSE_INSTANCE_ID/);
+
+    expect(loadConfig({ ...base, AI_DAILY_BUDGET: "0", AI_MINUTE_BUDGET: "0" })).toMatchObject({
+      aiDailyBudget: 0,
+      aiMinuteBudget: 0,
+    });
+    expect(loadConfig({ ...base, AI_DAILY_BUDGET: "1000000", AI_MINUTE_BUDGET: "10000" })).toMatchObject({
+      aiDailyBudget: 1_000_000,
+      aiMinuteBudget: 10_000,
+    });
+    expect(() => loadConfig({ ...base, AI_DAILY_BUDGET: "1000001" })).toThrow(/AI_DAILY_BUDGET/);
+    expect(() => loadConfig({ ...base, AI_DAILY_BUDGET: "-1" })).toThrow(/AI_DAILY_BUDGET/);
+    expect(() => loadConfig({ ...base, AI_DAILY_BUDGET: "many" })).toThrow(/AI_DAILY_BUDGET/);
+    expect(() => loadConfig({ ...base, AI_MINUTE_BUDGET: "10001" })).toThrow(/AI_MINUTE_BUDGET/);
+    expect(() => loadConfig({ ...base, AI_MINUTE_BUDGET: "1.5" })).toThrow(/AI_MINUTE_BUDGET/);
   });
 
   it("keeps test and running databases isolated", () => {

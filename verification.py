@@ -384,6 +384,40 @@ def expected_live_matrix(report: dict, durable_history: list[dict], reconnects: 
     }
 
 
+def assess_scale_identity(report: dict) -> tuple[bool, str]:
+    """Verify two-node scale traffic using X-Krikbuzz-Instance when exposed, or distinct origins otherwise."""
+    upstreams = report.get("upstreams", [])
+    two_upstreams = (
+        isinstance(upstreams, list)
+        and len(upstreams) == 2
+        and type(report.get("changedUpstreams")) is int
+        and report.get("changedUpstreams") == 10
+        and all(isinstance(item, dict) and type(item.get("initialClients")) is int for item in upstreams)
+        and sorted(item["initialClients"] for item in upstreams) == [25, 25]
+    )
+    instances = report.get("backendInstances")
+    if instances is not None:
+        if not isinstance(instances, list):
+            return False, "Invalid backend instance identity evidence"
+        if len(instances) == 0:
+            if report.get("instanceHeaderExposed") is False and two_upstreams:
+                return True, ""
+            return False, "Load test lacks two-upstream attendance and cross-node reconnect evidence"
+        changed_instances = report.get("changedBackendInstances")
+        if (
+            len(instances) != 2
+            or type(changed_instances) is not int
+            or changed_instances != 10
+            or not all(isinstance(item, dict) and type(item.get("initialClients")) is int for item in instances)
+            or sorted(item["initialClients"] for item in instances) != [25, 25]
+        ):
+            return False, "Load test lacks two distinct backend instances and 10 cross-instance reconnects"
+        return True, ""
+    if not two_upstreams:
+        return False, "Load test lacks two-upstream attendance and cross-node reconnect evidence"
+    return True, ""
+
+
 def assess_cadence(report: dict, deliveries: list[dict]) -> bool:
     start, end = report["start"], report["end"]
     if type(start) is not int or type(end) is not int or not 0 <= start < end or end - start != len(deliveries):
@@ -667,12 +701,10 @@ def run_realtime(args: argparse.Namespace, root: Path, result_dir: Path,
                                 "realtime/reconnects.json", "realtime/expected-pairs.json", "realtime/history.json"]
         result.reason = "" if status == "pass" else "Attendance, reconnect or timing evidence did not meet the gate"
         if args.profile == "scale" and status == "pass":
-            upstreams = report.get("upstreams", [])
-            if len(upstreams) != 2 or report.get("changedUpstreams") != 10 or sorted(
-                item.get("initialClients") for item in upstreams
-            ) != [25, 25]:
+            scale_ok, scale_reason = assess_scale_identity(report)
+            if not scale_ok:
                 result.status = "inconclusive"
-                result.reason = "Load test lacks two-upstream attendance and cross-node reconnect evidence"
+                result.reason = scale_reason
     return code == 124
 
 
@@ -848,8 +880,12 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         cli.error("Timeout must be a positive finite number")
     if args.list:
+        has_realtime = (root / "tests" / "realtime" / "load.ts").is_file()
         for gate in GATES:
-            suites = ",".join(available_bindings(root, gate)) or ("static,unit,runner" if gate == "BASE-1" else "planned")
+            bound = list(available_bindings(root, gate))
+            if has_realtime and gate in ("LOAD-1", "LOAD-2") and "realtime" not in bound:
+                bound.append("realtime")
+            suites = ",".join(bound) or ("static,unit,runner" if gate == "BASE-1" else "planned")
             print(f"{first_step(gate)}  {gate:<9} {suites}")
         return 0
     try:

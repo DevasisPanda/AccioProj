@@ -250,6 +250,96 @@ class VerificationTests(unittest.TestCase):
             self.assertEqual("fail", result.status)
             self.assertIn("H05", result.reason)
 
+    def test_list_reports_realtime_for_load_gates_only_when_harness_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with contextlib.redirect_stdout(io.StringIO()) as absent_out:
+                self.assertEqual(0, verifier.main(["--list"], root=root))
+            absent_lines = dict(
+                (line.split()[1], line.split()[2])
+                for line in absent_out.getvalue().splitlines()
+                if line.strip()
+            )
+            self.assertEqual("planned", absent_lines["LOAD-1"])
+            self.assertEqual("planned", absent_lines["LOAD-2"])
+
+            harness = root / "tests" / "realtime" / "load.ts"
+            harness.parent.mkdir(parents=True)
+            harness.write_text("// harness placeholder\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as present_out:
+                self.assertEqual(0, verifier.main(["--list"], root=root))
+            present_lines = dict(
+                (line.split()[1], line.split()[2])
+                for line in present_out.getvalue().splitlines()
+                if line.strip()
+            )
+            self.assertEqual("realtime", present_lines["LOAD-1"])
+            self.assertEqual("realtime", present_lines["LOAD-2"])
+
+    def test_blocked_status_and_exit_code_propagation(self):
+        passed = verifier.GateResult("BASE-1", "00", "unit", "local", "pass")
+        blocked = verifier.GateResult("LOAD-1", "04", "realtime", "scale", "blocked")
+        failed = verifier.GateResult("LOAD-2", "04", "realtime", "scale", "fail")
+        self.assertEqual(3, verifier.calculate_exit([passed, blocked]))
+        self.assertEqual(1, verifier.calculate_exit([blocked, failed]))
+        self.assertEqual(4, verifier.calculate_exit([blocked], runner_fault=True))
+
+        args = verifier.parser().parse_args(["--profile", "scale", "--gate", "LOAD-1"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            harness = root / "tests" / "realtime" / "load.ts"
+            harness.parent.mkdir(parents=True)
+            harness.write_text("// harness\n", encoding="utf-8")
+            result_dir = root / "out"
+            result_dir.mkdir()
+            results = [verifier.GateResult("LOAD-1", "04", "", "scale")]
+            self.assertFalse(verifier.run_realtime(args, root, result_dir, results, ["npm"], {}))
+            self.assertEqual("blocked", results[0].status)
+            self.assertEqual(3, verifier.calculate_exit(results))
+
+    def test_scale_identity_supports_backend_instances_and_upstream_fallback(self):
+        upstreams_ok = {
+            "upstreams": [
+                {"origin": "http://127.0.0.1:3000", "initialClients": 25, "finalClients": 25},
+                {"origin": "http://127.0.0.1:3001", "initialClients": 25, "finalClients": 25},
+            ],
+            "changedUpstreams": 10,
+        }
+        self.assertTrue(verifier.assess_scale_identity(upstreams_ok)[0])
+
+        both_ok = {
+            **upstreams_ok,
+            "instanceHeaderExposed": True,
+            "backendInstances": [
+                {"id": "api-a", "initialClients": 25, "finalClients": 25},
+                {"id": "api-b", "initialClients": 25, "finalClients": 25},
+            ],
+            "changedBackendInstances": 10,
+        }
+        self.assertTrue(verifier.assess_scale_identity(both_ok)[0])
+
+        # Two origins resolving to a single backend instance must fail verification.
+        same_backend = {
+            **upstreams_ok,
+            "instanceHeaderExposed": True,
+            "backendInstances": [{"id": "api-a", "initialClients": 50, "finalClients": 50}],
+            "changedBackendInstances": 0,
+        }
+        self.assertFalse(verifier.assess_scale_identity(same_backend)[0])
+
+        # When X-Krikbuzz-Instance is explicitly not exposed, fall back to distinct origins.
+        unexposed = {
+            **upstreams_ok,
+            "instanceHeaderExposed": False,
+            "backendInstances": [],
+            "changedBackendInstances": 0,
+        }
+        self.assertTrue(verifier.assess_scale_identity(unexposed)[0])
+
+        # Empty backendInstances without explicit unexposed flag should not pass.
+        ambiguous = {**upstreams_ok, "backendInstances": []}
+        self.assertFalse(verifier.assess_scale_identity(ambiguous)[0])
+
 
 if __name__ == "__main__":
     unittest.main()

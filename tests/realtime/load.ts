@@ -49,10 +49,15 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function http(path: string): Promise<unknown> {
+async function fetchJson(path: string): Promise<{ data: unknown; instanceId?: string }> {
   const response = await fetch(new URL(path, origin), { signal: AbortSignal.timeout(10_000) });
   assert.equal(response.status, 200, `GET ${path} status`);
-  return response.json();
+  const instanceId = response.headers.get("x-krikbuzz-instance")?.trim() || undefined;
+  return { data: await response.json(), instanceId };
+}
+
+async function http(path: string): Promise<unknown> {
+  return (await fetchJson(path)).data;
 }
 
 function object(value: unknown): Record<string, unknown> {
@@ -115,6 +120,7 @@ class Client {
   readonly samples: Sample[] = [];
   readonly failures: string[] = [];
   readonly upstreams: string[] = [];
+  readonly backendInstances: (string | undefined)[] = [];
   cursor = 0;
   socket?: WebSocket;
   private intentional = false;
@@ -124,7 +130,9 @@ class Client {
   connect(since: number, upstream = origin): Promise<number> {
     this.cursor = since;
     this.intentional = false;
+    const attemptIndex = this.upstreams.length;
     this.upstreams.push(upstream.origin);
+    this.backendInstances.push(undefined);
     const url = new URL("/ws", upstream);
     url.protocol = upstream.protocol === "https:" ? "wss:" : "ws:";
     url.searchParams.set("matchId", MATCH);
@@ -138,6 +146,11 @@ class Client {
         reject(new Error(`Client ${this.id} did not synchronize`));
       }, 15_000);
       function clearDeadline(): void { clearTimeout(timeout); }
+      socket.on("upgrade", (res) => {
+        const rawHeader = res.headers["x-krikbuzz-instance"];
+        const value = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+        this.backendInstances[attemptIndex] = value?.trim() || undefined;
+      });
       socket.on("message", (raw) => {
         const receivedAtMs = Date.now();
         try {
@@ -267,13 +280,22 @@ async function run(): Promise<void> {
   const outputDir = process.env.VERIFY_REALTIME_OUT ?? join("artifacts", "realtime", runId);
   await mkdir(outputDir, { recursive: true });
   const clients = Array.from({ length: CLIENT_COUNT }, (_, i) => new Client(i + 1));
+  const httpInstances = new Set<string>();
   const reconnects: Reconnect[] = [];
   const expectedPairs: [number, number][] = [];
   let durableHistory: Ball[] = [];
   let report: Record<string, unknown> = { runId, target: origin.origin, status: "fail", startedAt: new Date().toISOString() };
   try {
-    assert.deepEqual(await http("/api/health"), { status: "ok" });
-    const initial = await head();
+    const health = await fetchJson("/api/health");
+    if (health.instanceId) httpInstances.add(health.instanceId);
+    assert.deepEqual(health.data, { status: "ok" });
+    const matchesResponse = await fetchJson("/api/matches");
+    if (matchesResponse.instanceId) httpInstances.add(matchesResponse.instanceId);
+    assert(Array.isArray(matchesResponse.data), "Expected match list");
+    const demo = matchesResponse.data.map(object).find(match => match.id === MATCH);
+    assert(demo, "The demo match must be present");
+    assert.equal(demo.status, "live");
+    const initial = seqOf(demo.latestSeq);
     const firstUpstream = (id: number) => scalePeer && id % 2 === 0 ? scalePeer : origin;
     const returnUpstream = (id: number) => scalePeer && id % 2 !== 0 ? scalePeer : origin;
     await Promise.all(clients.map(client => client.connect(initial, firstUpstream(client.id))));
@@ -364,12 +386,44 @@ async function run(): Promise<void> {
       const client = clients[row.clientId - 1];
       return client && client.upstreams[0] !== client.upstreams.at(-1);
     }).length;
-    const scaled = !scalePeer || upstreams.length === 2 && changedUpstreams === DROP_COUNT;
+    const wsInstanceIds = clients.flatMap(client => client.backendInstances).filter((id): id is string => Boolean(id));
+    const instanceHeaderExposed = httpInstances.size > 0 || wsInstanceIds.length > 0;
+    const allClientsHaveInstance = clients.every(
+      client => Boolean(client.backendInstances[0]) && Boolean(client.backendInstances.at(-1)),
+    );
+    const backendInstances = [...new Set(wsInstanceIds)].map(id => ({
+      id,
+      initialClients: clients.filter(client => client.backendInstances[0] === id).length,
+      finalClients: clients.filter(client => client.backendInstances.at(-1) === id).length,
+    }));
+    const changedBackendInstances = reconnects.filter(row => {
+      const client = clients[row.clientId - 1];
+      return Boolean(
+        client && client.backendInstances[0] && client.backendInstances.at(-1)
+        && client.backendInstances[0] !== client.backendInstances.at(-1),
+      );
+    }).length;
+    let scaled = true;
+    if (scalePeer) {
+      if (instanceHeaderExposed) {
+        scaled = allClientsHaveInstance
+          && backendInstances.length === 2
+          && backendInstances.every(item => item.initialClients === CLIENT_COUNT / 2)
+          && changedBackendInstances === DROP_COUNT
+          && upstreams.length === 2
+          && changedUpstreams === DROP_COUNT;
+      } else {
+        console.warn("Warning: Target did not expose X-Krikbuzz-Instance header; falling back to origin-based scale check.");
+        scaled = upstreams.length === 2 && changedUpstreams === DROP_COUNT;
+      }
+    }
     report = { ...report, status: scaled ? status : "fail",
       gates: { "LOAD-1": scaled ? loadStatus : "fail", "LOAD-2": scaled && reconnectPassed ? "pass" : "fail" },
       start, firstEnd, finalStart, end, latencySummary, reconnects,
-      upstreams, changedUpstreams,
-      clients: clients.map(client => ({ id: client.id, failures: client.failures, upstreams: client.upstreams })) };
+      upstreams, changedUpstreams, instanceHeaderExposed, backendInstances, changedBackendInstances,
+      clients: clients.map(client => ({
+        id: client.id, failures: client.failures, upstreams: client.upstreams, backendInstances: client.backendInstances,
+      })) };
     await writeFile(join(outputDir, "samples.csv"), csv(liveSamples), "utf8");
     console.log(`50-client test: ${status}, ${liveSamples.length}/${expectedPairs.length} live samples; max ${latencySummary.maxMs}ms; p99 ${latencySummary.p99Ms}ms; ${reconnects.length}/10 reconnects`);
     if (status !== "pass" || !scaled) process.exitCode = status === "inconclusive" && scaled ? 3 : 1;

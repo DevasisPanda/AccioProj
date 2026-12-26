@@ -25,6 +25,11 @@ export interface AppConfig {
   vapidPrivateKey?: string;
   vapidSubject?: string;
   pushAllowedHosts: string[];
+  scaleMode: boolean;
+  trustProxy: boolean | number | string;
+  exposeInstanceId: boolean;
+  aiDailyBudget: number;
+  aiMinuteBudget: number;
 }
 
 export interface ConfigOptions {
@@ -138,10 +143,11 @@ export function loadConfig(
   }
 
   const redisEnabled = booleanValue(env, "REDIS_ENABLED", true);
+  const scaleMode = booleanValue(env, "SCALE_MODE", false);
   const redisUrl = value(env, "REDIS_URL");
   if (redisEnabled) {
     parsedUrl(required(env, "REDIS_URL"), ["redis:", "rediss:"], "REDIS_URL");
-  } else if (options.scale || nodeEnv === "production") {
+  } else if (options.scale || scaleMode || nodeEnv === "production") {
     invalid("REDIS_ENABLED", "must be true for scale and production.");
   }
 
@@ -199,11 +205,27 @@ export function loadConfig(
     invalid("PUSH_ALLOWED_HOSTS", "requires a comma-separated list of exact hostnames.");
   }
 
+  const trustProxyRaw = value(env, "TRUST_PROXY");
+  let trustProxy: boolean | number | string = false;
+  if (trustProxyRaw === "true") trustProxy = true;
+  else if (trustProxyRaw === "false" || trustProxyRaw === undefined) trustProxy = false;
+  else if (/^\d+$/.test(trustProxyRaw)) {
+    const hops = Number(trustProxyRaw);
+    if (!Number.isSafeInteger(hops) || hops > 10) invalid("TRUST_PROXY", "must be false, true, a hop count (0-10), or subnet list.");
+    trustProxy = hops;
+  } else {
+    trustProxy = trustProxyRaw.trim();
+  }
+  const exposeInstanceId = booleanValue(env, "EXPOSE_INSTANCE_ID", false);
+  const aiDailyBudget = integerValue(env, "AI_DAILY_BUDGET", 5000, 0, 1_000_000);
+  const aiMinuteBudget = integerValue(env, "AI_MINUTE_BUDGET", 60, 0, 10_000);
+
   return {
     nodeEnv, port, instanceId: value(env, "INSTANCE_ID") ?? "local",
     publicOrigin: origin.origin, databaseUrl, testDatabaseUrl, redisEnabled, redisUrl,
     jwtSecret, adminEmail, adminPassword, enableSimulator, ballIntervalMs,
     llmMode, llmProvider, llmApiKey, llmModel,
     vapidPublicKey, vapidPrivateKey, vapidSubject, pushAllowedHosts,
+    scaleMode, trustProxy, exposeInstanceId, aiDailyBudget, aiMinuteBudget,
   };
 }
