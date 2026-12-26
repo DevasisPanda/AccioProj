@@ -119,3 +119,18 @@ it('PRED-2 PRED-3 grades a partial chase on the winning wide, voids the unreacha
     } finally { rng.mockRestore(); }
   });
 }, 15_000);
+
+it('PRED-1 allows concurrent fan predictions in parallel via FOR SHARE without blocking each other', async () => {
+  await withMatchFixture(async (observer, matchId, addFan) => {
+    const [fanA, fanB] = await Promise.all([addFan(), addFan()]);
+    await withTransaction(observer, async (holder) => {
+      // Simulate another fan transaction holding FOR SHARE on the match row.
+      await holder.query('SELECT next_prediction FROM matches WHERE id=$1 FOR SHARE', [matchId]);
+      const results = await Promise.all([
+        submitPrediction(observer, matchId, fanA, { innings: 1, over: 1, bucket: '0-5' }),
+        submitPrediction(observer, matchId, fanB, { innings: 1, over: 1, bucket: '6-10' }),
+      ]);
+      expect(results.map((r) => r.status)).toEqual(['pending', 'pending']);
+    });
+  });
+}, 15_000);

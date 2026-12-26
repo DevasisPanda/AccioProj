@@ -1,6 +1,6 @@
 import type { Pool, PoolClient, QueryResultRow } from 'pg';
 import { randomUUID } from 'node:crypto';
-import { PredictionInputSchema, type Prediction, type Leader, type Slot, type Bucket, type User } from '@krikbuzz/contracts';
+import { PredictionInputSchema, type Prediction, type Leader, type PersonalRankResponse, type Slot, type Bucket, type User } from '@krikbuzz/contracts';
 import { HttpError, isUniqueViolation } from '../errors.js';
 import { getMatch } from '../matches/read.js';
 import { withTransaction } from '@krikbuzz/db';
@@ -21,7 +21,9 @@ export async function submitPrediction(pool: Pool, id: string, user: User, input
   const pick = PredictionInputSchema.parse(input);
   try {
     return await withTransaction(pool, async client => {
-      const { rows } = await client.query<{ next_prediction: Slot | null; overs_limit: number }>('SELECT next_prediction,overs_limit FROM matches WHERE id=$1 FOR UPDATE', [id]);
+      // FOR SHARE lets concurrent fan predictions proceed in parallel while still
+      // conflicting with appendBall's FOR UPDATE lock so F3 ordering is preserved.
+      const { rows } = await client.query<{ next_prediction: Slot | null; overs_limit: number }>('SELECT next_prediction,overs_limit FROM matches WHERE id=$1 FOR SHARE', [id]);
       const match = rows[0];
       if (!match) throw new HttpError(404, 'Match not found');
       if (pick.over > match.overs_limit) throw new HttpError(400, 'Invalid over');
@@ -50,6 +52,82 @@ export async function leaderboard(db: Pool | PoolClient, id: string, cycle?: num
     GROUP BY p.user_id,u.name
     ORDER BY points DESC, "exactHits" DESC, MIN(p.created_at), p.user_id ASC LIMIT 50`, [id, matchCycle]);
   return rows;
+}
+export async function personalRank(
+  db: Pool | PoolClient,
+  id: string,
+  userId: string,
+  cycle?: number,
+): Promise<PersonalRankResponse> {
+  const matchCycle = cycle ?? (await getMatch(db, id)).match_cycle;
+  const { rows } = await db.query<{
+    total_ranked: number;
+    rank: number | null;
+    points: number;
+    predictions_count: number;
+    exact_hits: number;
+    adjacent_hits: number;
+    misses: number;
+  }>(`
+    WITH ranked AS (
+      SELECT p.user_id,
+        SUM(p.points_awarded)::int AS points,
+        COUNT(*)::int AS predictions_count,
+        COUNT(*) FILTER (WHERE p.points_awarded = 10)::int AS exact_hits,
+        COUNT(*) FILTER (WHERE p.points_awarded = 3)::int AS adjacent_hits,
+        COUNT(*) FILTER (WHERE p.points_awarded = 0)::int AS misses,
+        ROW_NUMBER() OVER (
+          ORDER BY SUM(p.points_awarded) DESC,
+            COUNT(*) FILTER (WHERE p.points_awarded = 10) DESC,
+            MIN(p.created_at) ASC,
+            p.user_id ASC
+        )::int AS rank
+      FROM predictions p
+      WHERE p.match_id = $1 AND p.match_cycle = $2 AND p.status = 'scored'
+      GROUP BY p.user_id
+    )
+    SELECT
+      (SELECT COUNT(*)::int FROM ranked) AS total_ranked,
+      me.rank,
+      COALESCE(me.points, 0)::int AS points,
+      COALESCE(me.predictions_count, 0)::int AS predictions_count,
+      COALESCE(me.exact_hits, 0)::int AS exact_hits,
+      COALESCE(me.adjacent_hits, 0)::int AS adjacent_hits,
+      COALESCE(me.misses, 0)::int AS misses
+    FROM (SELECT 1) anchor
+    LEFT JOIN ranked me ON me.user_id = $3
+  `, [id, matchCycle, userId]);
+
+  const summary = rows[0]!;
+  let currentStreak = 0;
+  if (summary.predictions_count > 0) {
+    const scored = await db.query<{ points_awarded: number }>(
+      `SELECT points_awarded FROM predictions
+       WHERE match_id = $1 AND match_cycle = $2 AND user_id = $3 AND status = 'scored'
+       ORDER BY scored_at DESC, innings DESC, over_number DESC, id DESC`,
+      [id, matchCycle, userId],
+    );
+    for (const row of scored.rows) {
+      if (row.points_awarded === 10) currentStreak += 1;
+      else break;
+    }
+  }
+  const accuracyPct = summary.predictions_count > 0
+    ? Math.round((summary.exact_hits / summary.predictions_count) * 1000) / 10
+    : 0;
+
+  return {
+    matchCycle,
+    rank: summary.rank ?? null,
+    points: summary.points,
+    predictionsCount: summary.predictions_count,
+    exactHits: summary.exact_hits,
+    adjacentHits: summary.adjacent_hits,
+    misses: summary.misses,
+    currentStreak,
+    accuracyPct,
+    totalRanked: summary.total_ranked,
+  };
 }
 export async function predictionHistory(pool: Pool, id: string, userId: string) {
   const match = await getMatch(pool, id);

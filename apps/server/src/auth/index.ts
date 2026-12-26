@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import argon2 from 'argon2';
 import jwt from 'jsonwebtoken';
 import type { Pool } from 'pg';
+import type Redis from 'ioredis';
 import { Router, type Request, type RequestHandler } from 'express';
 import { LoginSchema, SignupSchema, type User } from '@krikbuzz/contracts';
 import { HttpError, isUniqueViolation } from '../errors.js';
@@ -13,14 +14,36 @@ function publicUser(row: StoredUser): User {
 export function hashPassword(password: string) {
   return argon2.hash(password, { type: argon2.argon2id, memoryCost: 19456, timeCost: 2, parallelism: 1 });
 }
+
 const issuer = 'krikbuzz-live';
 const audience = 'krikbuzz-fans';
-export function createAuth(pool: Pool, secret: string) {
+const AUTH_WINDOW_MS = 60_000;
+const AUTH_MAX_ATTEMPTS = 120;
+
+const authRateScript = `
+local t = redis.call('TIME')
+local now = tonumber(t[1])*1000 + math.floor(tonumber(t[2])/1000)
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - ${AUTH_WINDOW_MS})
+if redis.call('ZCARD', KEYS[1]) >= ${AUTH_MAX_ATTEMPTS} then
+  local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+  return math.max(1, math.ceil((tonumber(oldest[2]) + ${AUTH_WINDOW_MS} - now) / 1000))
+end
+redis.call('ZADD', KEYS[1], now, ARGV[1])
+redis.call('PEXPIRE', KEYS[1], ${AUTH_WINDOW_MS + 1})
+return 0
+`;
+
+export function createAuth(
+  pool: Pool,
+  secret: string,
+  redis: Redis | null = null,
+  options: { scaleMode?: boolean } = {},
+) {
   const router = Router();
   const dummy = hashPassword(randomUUID());
   let activeHashes = 0;
   async function boundedHash<T>(operation: () => Promise<T>): Promise<T> {
-    if (activeHashes >= 16) throw new HttpError(503,'Authentication is busy. Please try again.');
+    if (activeHashes >= 16) throw new HttpError(503, 'Authentication is busy. Please try again.');
     activeHashes++;
     try { return await operation(); }
     finally { activeHashes--; }
@@ -28,19 +51,49 @@ export function createAuth(pool: Pool, secret: string) {
   const tokenFor = (user: User) => jwt.sign({ email: user.email, name: user.name, role: user.role }, secret, {
     subject: user.id, algorithm: 'HS256', expiresIn: '1h', issuer, audience,
   });
-  const attempts = new Map<string, { count: number; expires: number }>();
-  function limit(req: Request) {
-    const key = req.ip ?? 'unknown';
+
+  const attempts = new Map<string, number[]>();
+  function limitInMemory(key: string) {
     const now = Date.now();
-    if (attempts.size > 1000) for (const [ip, entry] of attempts) if (entry.expires <= now) attempts.delete(ip);
-    const current = attempts.get(key);
-    const entry = current && current.expires > now ? current : { count: 0, expires: now + 60_000 };
-    if (entry.count >= 120) throw new HttpError(429, 'Too many authentication attempts', { retryAfter: Math.ceil((entry.expires - now) / 1000) });
-    entry.count++;
-    attempts.set(key, entry);
+    if (attempts.size > 1000) {
+      for (const [ip, stamps] of attempts) {
+        if ((stamps.at(-1) ?? 0) <= now - AUTH_WINDOW_MS) attempts.delete(ip);
+      }
+    }
+    const times = (attempts.get(key) ?? []).filter((time) => time > now - AUTH_WINDOW_MS);
+    if (times.length >= AUTH_MAX_ATTEMPTS) {
+      const retryAfter = Math.max(1, Math.ceil((times[0]! + AUTH_WINDOW_MS - now) / 1000));
+      attempts.set(key, times);
+      throw new HttpError(429, 'Too many authentication attempts', { retryAfter });
+    }
+    times.push(now);
+    attempts.set(key, times);
   }
+
+  async function limit(req: Request) {
+    const key = req.ip ?? 'unknown';
+    if (redis) {
+      let wait: number;
+      try {
+        wait = Number(await redis.eval(authRateScript, 1, `ratelimit:auth:${key}`, randomUUID()));
+      } catch {
+        if (options.scaleMode) {
+          throw new HttpError(503, 'Authentication temporarily unavailable');
+        }
+        console.warn('auth_ratelimit_fallback');
+        limitInMemory(key);
+        return;
+      }
+      if (wait > 0) {
+        throw new HttpError(429, 'Too many authentication attempts', { retryAfter: wait });
+      }
+      return;
+    }
+    limitInMemory(key);
+  }
+
   router.post('/signup', async (req, res) => {
-    limit(req);
+    await limit(req);
     const { email, name, password } = SignupSchema.parse(req.body);
     const hash = await boundedHash(() => hashPassword(password));
     try {
@@ -56,7 +109,7 @@ export function createAuth(pool: Pool, secret: string) {
     }
   });
   router.post('/login', async (req, res) => {
-    limit(req);
+    await limit(req);
     const { email, password } = LoginSchema.parse(req.body);
     const { rows } = await pool.query<StoredUser>('SELECT id,email,name,role,password_hash FROM users WHERE email=$1', [email]);
     const row = rows[0];

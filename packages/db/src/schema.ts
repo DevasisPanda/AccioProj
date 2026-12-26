@@ -90,6 +90,8 @@ export const balls = pgTable("balls", {
 }, (t) => [
   unique("balls_match_seq_key").on(t.matchId, t.seq),
   index("balls_over_idx").on(t.matchId, t.matchCycle, t.innings, t.overNumber, t.seq),
+  index("balls_commentary_pending_idx").on(t.matchId, t.seq).where(sql`${t.commentary} IS NULL`),
+  index("balls_match_cycle_innings_seq_idx").on(t.matchId, t.matchCycle, t.innings, t.seq),
   check("balls_seq_check", sql`${t.seq} BETWEEN 1 AND ${safeMax}`),
   check("balls_match_cycle_check", sql`${t.matchCycle} > 0`),
   check("balls_innings_check", sql`${t.innings} IN (1, 2)`),
@@ -186,6 +188,7 @@ export const outbox = pgTable("outbox", {
 }, (t) => [
   foreignKey({ columns: [t.matchId, t.relatedSeq], foreignColumns: [balls.matchId, balls.seq] }),
   index("outbox_pending_idx").on(t.availableAt, t.createdAt, t.id).where(sql`${t.dispatchedAt} IS NULL`),
+  index("outbox_dispatched_cleanup_idx").on(t.dispatchedAt).where(sql`${t.dispatchedAt} IS NOT NULL`),
   check("outbox_attempts_check", sql`${t.attempts} >= 0`),
 ]);
 
@@ -207,6 +210,8 @@ export const jobs = pgTable("jobs", {
 }, (t) => [
   foreignKey({ columns: [t.matchId, t.throughSeq], foreignColumns: [balls.matchId, balls.seq] }),
   index("jobs_claim_idx").on(t.state, t.availableAt, t.leaseUntil),
+  index("jobs_completed_cleanup_idx").on(t.completedAt).where(sql`${t.state} = 'completed'`),
+  index("jobs_failed_idx").on(t.kind, t.availableAt).where(sql`${t.state} = 'failed'`),
   check("jobs_match_cycle_check", sql`${t.matchCycle} > 0`),
   check("jobs_innings_check", sql`${t.innings} IN (1, 2)`),
   check("jobs_state_check", sql`${t.state} IN ('pending', 'running', 'completed', 'failed')`),
