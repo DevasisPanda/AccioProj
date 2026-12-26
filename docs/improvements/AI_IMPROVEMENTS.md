@@ -12,5 +12,5 @@
 | AI-IMP-06 | P2 | Varied grounded commentary (3–4 templates per outcome, zero invented details, terminal delivery result context) | Verified | `tests/unit/ai.test.ts` (pass) |
 | AI-IMP-07 | P2 | Deduplicated 3-highlight innings summaries safe for 0-wicket / short innings with terminal match result | Verified | `tests/unit/ai.test.ts` (pass) |
 | AI-IMP-08 | P2 | AI availability indicator via `GET /api/ai/status` backed by `getAiStatus(config)` | Verified | `npm run build` + `npm run test:unit` |
-| AI-IMP-09 | P2 | Contextual abuse rejection case in `tests/providers/provider.test.ts` | Implemented / Blocked (no live key run) | `npm run test:providers` (requires real key) |
+| AI-IMP-09 | P2 | Contextual abuse rejection case in `tests/providers/provider.test.ts` | Verified (Groq `qwen/qwen3.8-27b`) | `npm run test:providers` (5/5 pass in 1.98 s) |
 | AI-IMP-10 | P2 | Distinct phrasing variants validated strictly against server-computed `factIds` | Verified | `tests/unit/ai.test.ts` (pass) |

@@ -25,5 +25,5 @@ Last updated: 2026-12-26 (all authorized local code phases complete).
 | `yaml.safe_load` on `.github/workflows/ci.yml` | **Pass** | Valid workflow YAML |
 | Visual screenshot inspection | **Pass** | Inspected desktop light, desktop scorecard, desktop light/dark charts, mobile light/predict/chat/ask, and `812×375` landscape dark; polished fold height, mobile sticky header, and chart wicket dot spacing |
 | `npm run test:integration` / `test:contract` / `test:e2e` (live) / `test:realtime` | **Blocked (Docker stopped)** | Start Docker Desktop (`docker compose --profile scale up --build -d`) to run live DB/Redis/2-node/50-client suites |
-| `npm run test:providers` (`AI-4`) | **Blocked (no live key run)** | Contextual rejection test added; requires authorized `LLM_MODE=real` key |
+| `npm run test:providers` (`AI-4`) | **Pass (5/5 in 1.98 s)** | Verified live with Groq `qwen/qwen3.8-27b` (incl. contextual abuse block, Hinglish, BUG-01/02/06, prompt-injection moderation; 10/10 extra live calls validated, 0 fallbacks). See [docs/evidence/ai.md](../evidence/ai.md). |
 | Physical devices (`BONUS-2`, `BONUS-3`) & public origin (`REL-1`, `RUN-1`) | **Blocked (external)** | Requires phone/VAPID delivery, real microphone, and authorized HTTPS/WSS origin |

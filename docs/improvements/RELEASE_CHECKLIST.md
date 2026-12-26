@@ -17,6 +17,6 @@
 - [ ] `npm run test:contract` (blocked: Docker Desktop stopped).
 - [ ] Live full-stack `tests/e2e/match.spec.ts` & `capabilities.spec.ts` (blocked: Docker Desktop stopped).
 - [ ] 50-client single/dual/fault/capacity benchmarks (blocked: Docker Desktop stopped).
-- [ ] `AI-4` real-provider suite (`npm run test:providers`) (blocked: requires authorized `LLM_API_KEY`).
+- [x] `AI-4` real-provider suite (`npm run test:providers`) — verified 5/5 pass (1.98 s) with Groq `qwen/qwen3.8-27b` + 10/10 live grounding/Hinglish/injection checks. See [docs/evidence/ai.md](../evidence/ai.md).
 - [ ] Physical device `BONUS-2` (Web Push) and `BONUS-3` (microphone/speech) evidence (external device check).
 - [ ] `REL-1` / `RUN-1` authorized HTTPS/WSS public deployment verification (external hosting).

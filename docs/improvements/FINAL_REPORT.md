@@ -108,7 +108,7 @@ All 13 confirmed defects from `docs/evidence/release-review.md` (8 P1, 5 P2) plu
 | `npm run test:integration` | 13 pass (historical `9d86801`) | New suites added (`history-integrity`, `redis-recovery`, `FOR SHARE`) | Pending Docker |
 | `npm run test:contract` | 16 pass (historical `9d86801`) | Unchanged contract + new routes ready | Pending Docker |
 | `tests/e2e/match.spec.ts` & `capabilities.spec.ts` | 11 pass (historical `9d86801`) | All selectors preserved | Pending Docker |
-| `npm run test:providers` | Blocked | Contextual rejection test added | Blocked (no live key run) |
+| `npm run test:providers` | Blocked | **5/5 pass** (1.98 s, Groq `qwen/qwen3.8-27b`) | Verified (`docs/evidence/ai.md`) |
 
 ## 12. Before-and-After Screenshots
 
@@ -144,7 +144,7 @@ New/expanded suites:
 
 ## 16. Required Credentials or External Services
 
-- **AI-4:** One valid API key + model ID for `gemini`, `groq`, `openrouter`, or `openai` (`LLM_MODE=real`).
+- **AI-4 (verified locally):** Verified 5/5 (`npm run test:providers`, 1.98 s) and 10/10 expanded live checks with Groq `qwen/qwen3.8-27b` (key stored strictly in git-ignored `.env`; `AI_MINUTE_BUDGET=20`, `AI_DAILY_BUDGET=1000`, `LLM_MODE=degraded` for idle safety — flip `LLM_MODE=real` for live continuous traffic).
 - **BONUS-2:** Supported physical phone/browser with real push service endpoint + configured VAPID keys.
 - **BONUS-3:** Supported browser/device with microphone permission and native speech recognition/synthesis.
 - **REL-1 / RUN-1:** Always-on HTTPS/WSS hosting with persistent PostgreSQL 16 and Redis 7.
@@ -207,6 +207,6 @@ npm run test:providers
 - [x] Screenshots captured and visually inspected across desktop, mobile, dark mode, charts, scorecard, and `812×375` landscape.
 - [x] `README.md`, 10 Mermaid diagrams, walkthrough answers, and `docs/improvements/*` updated accurately.
 - [ ] Live PostgreSQL/Redis/Compose/50-client/capacity reruns (start Docker Desktop).
-- [ ] Real AI provider `AI-4` check (requires authorized `LLM_API_KEY`).
+- [x] Real AI provider `AI-4` check (verified 5/5 with Groq `qwen/qwen3.8-27b`).
 - [ ] Physical device `BONUS-2` / `BONUS-3` checks (requires device).
 - [ ] Public HTTPS/WSS `REL-1` / `RUN-1` check (requires authorized hosting).

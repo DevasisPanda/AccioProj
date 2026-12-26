@@ -2,7 +2,7 @@
 
 Krikbuzz Live is a real-time, mobile-first cricket match centre engineered for Indian cricket fans. It pairs a continuously simulated cricket match with durable PostgreSQL sequencing, gapless WebSocket replay, Redis-backed multi-instance fan-out, atomic over predictions, moderated fan chat, grounded AI Q&A/commentary/summaries, grounded SVG cricket visualizations, Light/Dark/System theming, offline scorecard recovery, Web Push wicket alerts, and voice-enabled match questions.
 
-> **Engineering status:** All 13 defects identified in the [release review](docs/evidence/release-review.md) have been fixed and covered by regression tests (`72/72` unit tests, `24/24` Python runner tests, `11/11` Chromium regression/visual/accessibility tests, strict TypeScript, ESLint, and production Vite build all passing). Live PostgreSQL/Redis integration, contract, two-node Compose, and 50-client realtime gates are ready to rerun once Docker Desktop is started. Real-provider (`AI-4`), physical-device (`BONUS-2`/`BONUS-3`), and public HTTPS/WSS (`REL-1`/`RUN-1`) checks remain explicitly blocked pending authorized keys, devices, and hosting. See [FINAL_REPORT.md](docs/improvements/FINAL_REPORT.md).
+> **Engineering status:** All 13 defects identified in the [release review](docs/evidence/release-review.md) have been fixed and covered by regression tests (`72/72` unit tests, `24/24` Python runner tests, `11/11` Chromium regression/visual/accessibility tests, **`5/5` real Groq `AI-4` provider tests**, strict TypeScript, ESLint, and production Vite build all passing). Live PostgreSQL/Redis integration, contract, two-node Compose, and 50-client realtime gates are ready to rerun once Docker Desktop is started. Physical-device (`BONUS-2`/`BONUS-3`) and public HTTPS/WSS (`REL-1`/`RUN-1`) checks remain explicitly blocked pending devices and hosting. See [FINAL_REPORT.md](docs/improvements/FINAL_REPORT.md).
 
 ## Feature Highlights
 
@@ -219,7 +219,6 @@ npm run test:providers
 ## Known Limitations & External Blockers
 
 - **Docker/PostgreSQL/Redis:** Stopped in the current local execution environment, so fresh live reruns of integration, contract, full-stack E2E, Compose, and 50-client/capacity benchmarks await starting Docker Desktop.
-- **AI-4 (real provider):** No live provider API key run executed in this environment.
 - **BONUS-2 / BONUS-3 (physical devices):** Live phone Web Push delivery and real microphone/speech readback require supported physical devices.
 - **REL-1 / RUN-1 (public link):** Authorized HTTPS/WSS deployment URL required for public verification.
 - **100,000-fan capacity:** Discussed analytically with measured payload sizes in [docs/walkthrough.md](docs/walkthrough.md); not claimed without distributed load testing.

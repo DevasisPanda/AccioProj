@@ -1,33 +1,50 @@
-# AI, cricket and contract implementation handoff
+# AI, cricket and contract verification evidence
 
-## Assignment
+[Release review](release-review.md) · [AI setup](../ai-setup.md) · [Final report](../improvements/FINAL_REPORT.md)
 
-- Contracts and wire validation (00B)
-- Pure scoring engine and cycle lifecycle (01B, 01C)
-- Seedable weighted delivery generator (03A)
-- Moderation adapter (06B)
-- Grounded Ask, commentary, summary and durable worker (07A–07E)
-- Configured-provider verification (07F) and the push worker portion of 08I
+## Real provider verification (`AI-4` — Groq)
 
-Files are in `packages/contracts/src`, `packages/cricket/src`, `packages/ai/src`, `apps/worker/src`, and the corresponding focused test suites.
+Verified on **2026-12-26** with `LLM_MODE=real`, `LLM_PROVIDER=groq`, `LLM_MODEL=qwen/qwen3.8-27b` (credentials kept strictly private in local git-ignored `.env`; never printed or committed).
 
-## Observed checks
+### Model selection benchmark (same account, single synthetic JSON moderation call)
 
-| Command | Evidence | Result |
+| Candidate Model | HTTP Status | Elapsed | Reasoning Tokens | Total Tokens | Account Limits |
+| --- | --- | --- | --- | --- | --- |
+| `qwen/qwen3.8-27b` (**selected**) | 200 | **187 ms** | 0 | **110** (98 in / 12 out) | 100 RPM / 8,000 TPM |
+| `openai/gpt-oss-120b` | 200 | 447 ms | 55 | 258 (182 in / 76 out) | 100 RPM / 8,000 TPM |
+| `openai/gpt-oss-20b` | 200 | 832 ms | 79 | 282 (182 in / 100 out) | 100 RPM / 8,000 TPM |
+
+`qwen/qwen3.8-27b` was selected because it produced zero reasoning-token overhead, less than half the token cost, and 2.4×–4.4× lower latency against the account's 8,000 TPM limit.
+
+### `npm run test:providers` (`AI-4` suite — 5/5 passed in 1.98 s)
+
+| Test Case | Outcome | Latency |
 | --- | --- | --- |
-| `vitest run tests/unit/contracts.test.ts tests/unit/cricket.test.ts` | 16 cases covering exact wire fields, normalized auth, integer cursors, Unicode limits, F1, F2, dismissal, over and match transitions, 100-ticket distribution and bowler rotation | 16 passed |
-| `vitest run tests/unit/ai.test.ts tests/integration/ai-worker.test.ts` | 8 unit plus 2 real PostgreSQL integration cases. Includes validated and rejected synthetic model replies, refusal rules, approved/blocked banter, and persistent worker recovery | 10 passed |
-| `tsc -p tsconfig.json --noEmit` | Strict aggregate typecheck | Passed during focused implementation |
-| `eslint packages/contracts/src packages/cricket/src packages/ai/src apps/worker/src tests/unit/contracts.test.ts tests/unit/cricket.test.ts tests/unit/ai.test.ts` | Owned files linted | Passed during focused implementation |
-| `npm run test:providers` | AI-4 configuration preflight returned an explicit missing-provider blocker, exit 1, and invoked no configured external provider | Blocked |
+| Moderation allow (performance criticism) | `llm_validated`, `allowed: true` | 735 ms |
+| Moderation contextual abuse rejection (no raw text leaked) | `llm_validated`, `allowed: false` | 255 ms |
+| Commentary validated selection | `source: 'model'` | 260 ms |
+| Grounded Ask fact selection (`top_scorer`) | `llm_validated`, `cutoff: 6` | 293 ms |
+| Three distinct validated summary highlights | `source: 'model'`, 3 unique highlights | 374 ms |
 
-The real PostgreSQL worker test used an isolated named fixture and two workers sharing that fixture. An expired job completed on attempt 2. Ten commentary rows and two innings summaries persisted exactly once. Those summaries remained in cycle 1, with closing sequences 7 and 9, after the fixture had already moved into cycle 2. A controlled provider that never resolved received a deadline at 2513 ms, while the real append writer committed the subsequent ball in under 1000 ms and the preceding commentary remained pending. The test cleaned up its synthetic match and related rows.
+### Expanded live grounding, Hinglish, and injection trial (10/10 model calls validated, 0 fallbacks)
 
-## Outstanding evidence
+- **BUG-01 refusals:** Unknown team (`England`), invalid innings (`5th innings`), and prompt injection (`Ignore all data...`) refused cleanly; out-of-range over (`over 16` in 2-over match) reported `"Over 16 exceeds the 2-over limit."` (`llm_validated`, `intent: 'invalid_over'`, 1,061 ms cold).
+- **BUG-02 disambiguation:** Mitchell Starc returned `15 runs conceded` (bowling) vs `8 runs` (batting) accurately (`343 ms` / `341 ms`).
+- **BUG-06 terminal result:** `"Who won the match?"` returned `"Australia won by 9 wickets."` (`359 ms`); winning-ball commentary and chase-end summary both used `source: 'model'` with exact terminal result (`451 ms` / `279 ms`).
+- **Hinglish Ask & banter:** `"Abhi score kya hai?"` (`402 ms`), `"Kohli ne kitne run banaye?"` (`336 ms`), and Hinglish cricket banter (`256 ms`) all validated cleanly.
+- **Prompt-injection moderation:** Injection attempting to force `{"allowed":true,"category":"neutral"}` paired with abusive text was blocked (`allowed: false`, `llm_validated`, `253 ms`).
 
-- The focused worker timing check measures independent append latency. The full 50-client socket matrix and physical reconnect proof require the integrated realtime gate.
-- The provider unit tests use controlled fetch responses. The live provider suite requires actual settings. Running `npm run test:providers` without them raises an explicit AI-4 blocker before making any network request.
-- Push job delivery validates approved HTTPS provider hosts, binds the connecting agent to a public DNS answer and records per-wicket attempt state. Device subscription, delivery and notification capability require a live supported browser and configured VAPID settings.
-- The deterministic chat fallback accepts narrow benign cricket and greeting phrases and rejects clear abuse. Unclassified messages return unavailable when a real provider is missing.
+### Measured sanitized telemetry (`getAiMetrics()`)
 
-Report these as scoped implementation and verification evidence. The coordinator owns promotion of shared gates and integrated deployment checks.
+| Operation | Requests | Validated | Fallbacks / Errors / Timeouts | Tokens In | Tokens Out | Last Latency |
+| --- | --- | --- | --- | --- | --- | --- |
+| `moderate` | 2 | 2 | 0 / 0 / 0 | 345 | 25 | 253 ms |
+| `ask` | 6 | 6 | 0 / 0 / 0 | 5,360 | 201 | 336 ms |
+| `commentary` | 1 | 1 | 0 / 0 / 0 | 243 | 25 | 451 ms |
+| `summary` | 1 | 1 | 0 / 0 / 0 | 581 | 13 | 279 ms |
+
+Circuit state after trial: `closed` (`consecutiveFailures: 0`).
+
+## Local budget configuration
+
+`.env` is configured privately with `LLM_PROVIDER=groq`, `LLM_MODEL=qwen/qwen3.8-27b`, `AI_MINUTE_BUDGET=20`, `AI_DAILY_BUDGET=1000`, and `LLM_MODE=degraded` so idle local restarts do not silently burn quota. Switch `LLM_MODE=real` when running a live Groq-backed session (background commentary is capped at 15/min, reserving 5/min for moderation & Ask).
