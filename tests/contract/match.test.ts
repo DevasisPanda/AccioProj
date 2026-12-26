@@ -63,4 +63,24 @@ describe("HTTP-3 HTTP-2 · match and simulator contracts", () => {
     }
     expect((await request(listener, "/api/matches/absent/balls?since=0")).status).toBe(404);
   });
+
+  it("HTTP-2 DB-1 serves complete cycle-scoped innings scorecard matching committed balls", async () => {
+    const match = await demo(listener);
+    const scRes = await request(listener, `/api/matches/demo/scorecard?cycle=${match.matchCycle}&innings=${match.currentInnings}`);
+    expect(scRes.status).toBe(200);
+    const sc = jsonObject(scRes.body);
+    expect(sc.matchId).toBe("demo");
+    expect(sc.matchCycle).toBe(match.matchCycle);
+    expect(sc.innings).toBe(match.currentInnings);
+    expect(sc.throughSeq).toBe(match.latestSeq);
+    expect(sc.available).toBe(true);
+    const ballsRes = await request(listener, "/api/matches/demo/balls?since=0");
+    const inningsBalls = (jsonObject(ballsRes.body).balls as unknown[])
+      .map(jsonObject)
+      .filter((b) => b.matchCycle === match.matchCycle && b.innings === match.currentInnings);
+    const expectedExtras = inningsBalls.reduce((sum, b) => sum + Number(b.extrasRuns), 0);
+    expect(jsonObject(sc.extras).total).toBe(expectedExtras);
+    expect((await request(listener, "/api/matches/demo/scorecard?innings=3")).status).toBe(400);
+    expect((await request(listener, "/api/matches/absent/scorecard")).status).toBe(404);
+  });
 });

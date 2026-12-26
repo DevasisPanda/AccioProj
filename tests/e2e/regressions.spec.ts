@@ -3,7 +3,13 @@ import AxeBuilder from "@axe-core/playwright";
 import { createServer, type Server } from "node:http";
 import { readFile } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
-import type { Ball, Leader, Match, Message, Prediction, Scoreboard } from "@krikbuzz/contracts";
+import type {
+  Ball, Batter, Bowler, Innings, InningsScorecardResponse, Leader, Match, Message, Prediction, Scoreboard,
+} from "@krikbuzz/contracts";
+import {
+  computeExtras, computeFallOfWickets, computeOverTotals, computePartnerships, computeScoringMix, formatOvers,
+  predictNextCrease,
+} from "@krikbuzz/cricket";
 
 const distDir = resolve(process.cwd(), "apps/web/dist");
 
@@ -141,6 +147,71 @@ function makeMatch(overrides: {
   };
 }
 
+function buildScorecard(
+  match: Match,
+  innings: Innings,
+  inningsBalls: Ball[],
+  scoreboard: Scoreboard,
+  overrides: Partial<InningsScorecardResponse> = {},
+): InningsScorecardResponse {
+  const extrasRaw = computeExtras(inningsBalls);
+  const lastBall = inningsBalls.at(-1);
+  return {
+    matchId: match.id,
+    matchCycle: match.matchCycle,
+    innings,
+    throughSeq: scoreboard.throughSeq,
+    available: inningsBalls.length > 0,
+    scoreboard: inningsBalls.length > 0 ? scoreboard : null,
+    extras: {
+      ...extrasRaw,
+      total: extrasRaw.wide + extrasRaw.no_ball + extrasRaw.bye + extrasRaw.leg_bye,
+    },
+    falls: computeFallOfWickets(inningsBalls),
+    partnerships: computePartnerships(inningsBalls, scoreboard.inningsComplete),
+    overTotals: computeOverTotals(inningsBalls, match.oversLimit, scoreboard.inningsComplete),
+    scoringMix: computeScoringMix(inningsBalls),
+    activeCrease: inningsBalls.length > 0 && lastBall && !scoreboard.inningsComplete && !scoreboard.cycleComplete
+      ? predictNextCrease(lastBall, scoreboard)
+      : null,
+    ...overrides,
+  };
+}
+
+function defaultScorecardsForMatch(match: Match): Partial<Record<Innings, InningsScorecardResponse>> {
+  const cycleBalls = match.recentBalls.filter((b) => b.matchCycle === match.matchCycle);
+  const result: Partial<Record<Innings, InningsScorecardResponse>> = {};
+  const inn1Balls = cycleBalls.filter((b) => b.innings === 1);
+  if (match.currentInnings === 1) {
+    result[1] = buildScorecard(match, 1, inn1Balls, match.scoreboard);
+  } else {
+    const inn2Balls = cycleBalls.filter((b) => b.innings === 2);
+    if (inn1Balls.length > 0) {
+      const inn1Scoreboard: Scoreboard = {
+        matchCycle: match.matchCycle,
+        innings: 1,
+        throughSeq: inn1Balls.at(-1)!.seq,
+        battingTeam: match.teamA,
+        bowlingTeam: match.teamB,
+        runs: match.scoreboard.target !== null ? match.scoreboard.target - 1 : inn1Balls.reduce((s, b) => s + b.totalRuns, 0),
+        wickets: inn1Balls.filter((b) => b.isWicket).length,
+        legalBalls: inn1Balls.filter((b) => b.isLegal).length,
+        overs: formatOvers(inn1Balls.filter((b) => b.isLegal).length),
+        crr: 0,
+        target: null,
+        requiredRate: null,
+        inningsComplete: true,
+        cycleComplete: false,
+        batters: [],
+        bowlers: [],
+      };
+      result[1] = buildScorecard(match, 1, inn1Balls, inn1Scoreboard);
+    }
+    result[2] = buildScorecard(match, 2, inn2Balls, match.scoreboard);
+  }
+  return result;
+}
+
 async function mockBaseApis(
   page: Page,
   match: Match,
@@ -148,14 +219,43 @@ async function mockBaseApis(
     leaders?: Leader[] | "503";
     messages?: Message[] | "503";
     predictions?: Prediction[];
+    scorecards?: Partial<Record<Innings, InningsScorecardResponse | "503">>;
   } = {},
 ): Promise<{ wsConnections: number }> {
   const state = { wsConnections: 0 };
+  const defaults = defaultScorecardsForMatch(match);
   await page.routeWebSocket("**/ws?*", (socket) => {
     state.wsConnections += 1;
     socket.send(JSON.stringify({ type: "synced", matchId: match.id, throughSeq: match.latestSeq }));
   });
   await page.route("**/api/matches", (route) => route.fulfill({ json: [match] }));
+  await page.route("**/api/matches/demo/scorecard*", (route) => {
+    const url = new URL(route.request().url());
+    const innings = (Number(url.searchParams.get("innings")) === 1 ? 1 : 2) as Innings;
+    const requested = opts.scorecards?.[innings];
+    if (requested === "503") {
+      return route.fulfill({ status: 503, json: { error: "Scorecard unavailable" } });
+    }
+    if (requested) return route.fulfill({ json: requested });
+    const fallback = defaults[innings];
+    if (fallback) return route.fulfill({ json: fallback });
+    return route.fulfill({
+      json: {
+        matchId: match.id,
+        matchCycle: match.matchCycle,
+        innings,
+        throughSeq: 0,
+        available: false,
+        scoreboard: null,
+        extras: { none: 0, wide: 0, no_ball: 0, bye: 0, leg_bye: 0, total: 0 },
+        falls: [],
+        partnerships: [],
+        overTotals: [],
+        scoringMix: { dots: 0, onesTwosThrees: 0, fours: 0, sixes: 0, extras: 0 },
+        activeCrease: null,
+      } satisfies InningsScorecardResponse,
+    });
+  });
   await page.route("**/api/matches/demo/leaderboard*", (route) => {
     if (route.request().url().includes("/leaderboard/me")) {
       return route.fulfill({ status: 404, json: { error: "Not found" } });
@@ -178,7 +278,7 @@ async function mockBaseApis(
   return state;
 }
 
-test("BUG-06 renders terminal results without need/RRR and scopes Last 6 to current innings", async ({ page }) => {
+test("UI-1 SCORE-2 BUG-06 renders terminal results without need/RRR and scopes Last 6 to current innings", async ({ page }) => {
   const balls = [
     makeBall({ seq: 1, matchCycle: 1, innings: 1, overNumber: 1, ballInOver: 1, runsOffBat: 4, totalRuns: 4 }),
     makeBall({ seq: 2, matchCycle: 1, innings: 1, overNumber: 2, ballInOver: 6, runsOffBat: 6, totalRuns: 6 }),
@@ -220,7 +320,7 @@ test("BUG-06 renders terminal results without need/RRR and scopes Last 6 to curr
   await expect(board.locator(".outcomes .outcome")).toHaveCount(3);
 });
 
-test("BUG-06 shows defending win and tie accurately", async ({ page }) => {
+test("UI-1 SCORE-2 BUG-06 shows defending win and tie accurately", async ({ page }) => {
   const tiedMatch = makeMatch({
     balls: [makeBall({ seq: 12, innings: 2, overNumber: 2, ballInOver: 6, strikerName: "Warner", nonStrikerName: "Head", bowlerName: "Bumrah", runsOffBat: 0, totalRuns: 0 })],
     status: "completed",
@@ -245,7 +345,7 @@ test("BUG-06 shows defending win and tie accurately", async ({ page }) => {
   await expect(page.getByRole("region", { name: "Live scoreboard" }).getByText("Match tied")).toBeVisible();
 });
 
-test("BUG-05 cancels in-flight login on Escape so a late response never installs a session", async ({ page }) => {
+test("UI-2 AUTH-1 BUG-05 cancels in-flight login on Escape so a late response never installs a session", async ({ page }) => {
   const match = makeMatch();
   await mockBaseApis(page, match);
   let releaseLogin!: () => void;
@@ -274,7 +374,7 @@ test("BUG-05 cancels in-flight login on Escape so a late response never installs
   await expect(page.getByRole("button", { name: "Log in", exact: true })).toBeVisible();
 });
 
-test("BUG-05 cancels in-flight login when switching to signup mode", async ({ page }) => {
+test("UI-2 AUTH-1 BUG-05 cancels in-flight login when switching to signup mode", async ({ page }) => {
   const match = makeMatch();
   await mockBaseApis(page, match);
   let releaseLogin!: () => void;
@@ -301,7 +401,7 @@ test("BUG-05 cancels in-flight login when switching to signup mode", async ({ pa
   await expect(page.getByRole("button", { name: "Log out" })).toHaveCount(0);
 });
 
-test("BUG-04 stale GET cannot overwrite newer accepted POST prediction and logout clears private picks", async ({ page }) => {
+test("UI-2 PRED-1 BUG-04 stale GET cannot overwrite newer accepted POST prediction and logout clears private picks", async ({ page }) => {
   const match = makeMatch();
   await mockBaseApis(page, match);
   let releaseGet!: () => void;
@@ -357,7 +457,7 @@ test("BUG-04 stale GET cannot overwrite newer accepted POST prediction and logou
   await expect(page.getByRole("region", { name: "Your predictions" }).getByText("6-10")).toHaveCount(0);
 });
 
-test("BUG-08 landscape 812x375 unpins scoreboard and avoids horizontal overflow", async ({ page }) => {
+test("UI-1 BUG-08 landscape 812x375 unpins scoreboard and avoids horizontal overflow", async ({ page }) => {
   await page.setViewportSize({ width: 812, height: 375 });
   const match = makeMatch();
   await mockBaseApis(page, match);
@@ -369,7 +469,7 @@ test("BUG-08 landscape 812x375 unpins scoreboard and avoids horizontal overflow"
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
-test("BUG-09 503 errors show explicit retry UI instead of empty copy and retry without resetting WS cursor", async ({ page }) => {
+test("UI-1 UI-3 BUG-09 503 errors show explicit retry UI instead of empty copy and retry without resetting WS cursor", async ({ page }) => {
   const match = makeMatch();
   const ws = await mockBaseApis(page, match, { leaders: "503", messages: "503" });
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -382,7 +482,7 @@ test("BUG-09 503 errors show explicit retry UI instead of empty copy and retry w
   expect(ws.wsConnections).toBe(1);
 });
 
-test("BUG-10 preserves newly typed chat draft across in-flight send and clears on logout", async ({ page }) => {
+test("UI-2 CHAT-3 BUG-10 preserves newly typed chat draft across in-flight send and clears on logout", async ({ page }) => {
   const match = makeMatch();
   await mockBaseApis(page, match);
   await page.route("**/api/auth/login", (route) =>
@@ -426,7 +526,7 @@ test("BUG-10 preserves newly typed chat draft across in-flight send and clears o
   await expect(input).toHaveValue("");
 });
 
-test("BUG-11 chat opens scrolled to bottom and tracks unread count when scrolled up", async ({ page }) => {
+test("UI-1 CHAT-3 BUG-11 chat opens scrolled to bottom and tracks unread count when scrolled up", async ({ page }) => {
   const messages: Message[] = Array.from({ length: 20 }, (_, i) => ({
     id: `m-${i + 1}`,
     matchId: "demo",
@@ -442,6 +542,8 @@ test("BUG-11 chat opens scrolled to bottom and tracks unread count when scrolled
     sendLiveMessage = (msg: Message) => socket.send(JSON.stringify({ type: "chat", matchId: match.id, message: msg }));
   });
   await page.route("**/api/matches", (route) => route.fulfill({ json: [match] }));
+  await page.route("**/api/matches/demo/scorecard*", (route) =>
+    route.fulfill({ json: defaultScorecardsForMatch(match)[1]! }));
   await page.route("**/api/matches/demo/leaderboard*", (route) => route.fulfill({ json: [] }));
   await page.route("**/api/matches/demo/chat*", (route) => route.fulfill({ json: { messages } }));
   await page.route("**/api/matches/demo/summaries*", (route) => route.fulfill({ json: { summaries: [] } }));
@@ -467,7 +569,7 @@ test("BUG-11 chat opens scrolled to bottom and tracks unread count when scrolled
   await expect(page.getByRole("button", { name: /Jump to latest/i })).toHaveCount(0);
 });
 
-test("Theme toggle cycles and persists dark mode with expanded scorecard, SVG charts, and WCAG contrast", async ({ page }) => {
+test("UI-1 Theme toggle cycles and persists dark mode with expanded scorecard, SVG charts, and WCAG contrast", async ({ page }) => {
   const match = makeMatch();
   await mockBaseApis(page, match);
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -502,7 +604,7 @@ test("Theme toggle cycles and persists dark mode with expanded scorecard, SVG ch
     .map((issue) => issue.id)).toEqual([]);
 });
 
-test("Responsive sweep has zero horizontal overflow across mobile, tablet, and desktop widths", async ({ page }) => {
+test("UI-1 Responsive sweep has zero horizontal overflow across mobile, tablet, and desktop widths", async ({ page }) => {
   const match = makeMatch();
   await mockBaseApis(page, match);
   const widths = [320, 360, 375, 390, 412, 430, 768, 1024, 1280, 1440, 1920];
@@ -513,4 +615,494 @@ test("Responsive sweep has zero horizontal overflow across mobile, tablet, and d
     const fits = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
     expect(fits, `Expected zero overflow at ${width}px`).toBe(true);
   }
+});
+
+test("UI-1 UI-3 SCORE-1 R2 snapshot with wicket on ball 3 puts star on authoritative striker and hides star when striker is unknown", async ({ page }) => {
+  const balls = [
+    makeBall({ seq: 1, overNumber: 1, ballInOver: 1, strikerName: "Rohit", nonStrikerName: "Gill", runsOffBat: 2, totalRuns: 2 }),
+    makeBall({ seq: 2, overNumber: 1, ballInOver: 2, strikerName: "Rohit", nonStrikerName: "Gill", runsOffBat: 1, totalRuns: 1 }),
+    makeBall({ seq: 3, overNumber: 1, ballInOver: 3, strikerName: "Gill", nonStrikerName: "Rohit", runsOffBat: 0, totalRuns: 0, isWicket: true, wicketType: "bowled", dismissedBatter: "Gill" }),
+    makeBall({ seq: 4, overNumber: 1, ballInOver: 4, strikerName: "Kohli", nonStrikerName: "Rohit", runsOffBat: 2, totalRuns: 2 }),
+    makeBall({ seq: 5, overNumber: 1, ballInOver: 5, strikerName: "Kohli", nonStrikerName: "Rohit", runsOffBat: 0, totalRuns: 0 }),
+  ];
+  const match = makeMatch({
+    balls,
+    scoreboard: {
+      throughSeq: 5,
+      runs: 5,
+      wickets: 1,
+      legalBalls: 5,
+      overs: "0.5",
+      crr: 6.0,
+      batters: [
+        { name: "Rohit", runs: 3, balls: 2, fours: 0, sixes: 0, strikeRate: 150.0, isOut: false },
+        { name: "Gill", runs: 0, balls: 1, fours: 0, sixes: 0, strikeRate: 0.0, isOut: true },
+        { name: "Kohli", runs: 2, balls: 2, fours: 0, sixes: 0, strikeRate: 100.0, isOut: false },
+      ],
+      bowlers: [{ name: "Starc", legalBalls: 5, overs: "0.5", runsConceded: 5, wickets: 1, economy: 6.0 }],
+    },
+  });
+  const card = buildScorecard(match, 1, balls, match.scoreboard, {
+    activeCrease: { strikerName: "Kohli", nonStrikerName: "Rohit", bowlerName: "Starc" },
+  });
+  await mockBaseApis(page, match, { scorecards: { 1: card } });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(origin);
+  const crease = page.getByLabel("Current players at the crease");
+  await expect(crease).toBeVisible();
+  await expect(crease.locator(".crease-item--striker")).toContainText("Kohli*");
+  await expect(crease).not.toContainText("Rohit*");
+
+  // When striker identity is unknown (null), never fall back to notOut[0] (Rohit).
+  const unknownCard = buildScorecard(match, 1, balls, match.scoreboard, {
+    activeCrease: { strikerName: null, nonStrikerName: "Rohit", bowlerName: "Starc" },
+  });
+  await page.route("**/api/matches/demo/scorecard*", (route) => route.fulfill({ json: unknownCard }));
+  await page.reload();
+  await expect(crease).toBeVisible();
+  await expect(crease).toContainText("Rohit");
+  await expect(crease).not.toContainText("*");
+});
+
+test("UI-1 UI-3 SCORE-1 R2 snapshot 100 shows 9 full-innings extras instead of 2 from 24-ball window and Load older leaves totals unchanged", async ({ page }) => {
+  const allBalls: Ball[] = [];
+  let legal = 0;
+  for (let seq = 1; seq <= 100; seq += 1) {
+    const isEarlyWide = seq <= 7; // 7 extras before the 24-ball window
+    const isRecentWide = seq === 90 || seq === 95; // only 2 extras inside seq 77..100
+    const isWide = isEarlyWide || isRecentWide;
+    const overNumber = Math.floor(legal / 6) + 1;
+    const ballInOver = isWide ? (legal % 6) : ((legal % 6) + 1);
+    if (!isWide) legal += 1;
+    allBalls.push(makeBall({
+      seq,
+      overNumber,
+      ballInOver: Math.max(1, ballInOver),
+      isLegal: !isWide,
+      strikerName: "Kohli",
+      nonStrikerName: "Rohit",
+      bowlerName: "Starc",
+      runsOffBat: isWide ? 0 : 1,
+      extrasRuns: isWide ? 1 : 0,
+      extrasType: isWide ? "wide" : "none",
+      totalRuns: 1,
+    }));
+  }
+  const scoreboard: Scoreboard = {
+    matchCycle: 1,
+    innings: 1,
+    throughSeq: 100,
+    battingTeam: "India",
+    bowlingTeam: "Australia",
+    runs: 100,
+    wickets: 0,
+    legalBalls: legal,
+    overs: formatOvers(legal),
+    crr: Number(((100 * 6) / legal).toFixed(2)),
+    target: null,
+    requiredRate: null,
+    inningsComplete: false,
+    cycleComplete: false,
+    batters: [
+      { name: "Kohli", runs: 91, balls: 91, fours: 0, sixes: 0, strikeRate: 100.0, isOut: false },
+      { name: "Rohit", runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0.0, isOut: false },
+    ],
+    bowlers: [{ name: "Starc", legalBalls: legal, overs: formatOvers(legal), runsConceded: 100, wickets: 0, economy: Number(((100 * 6) / legal).toFixed(2)) }],
+  };
+  const match = makeMatch({ balls: allBalls, scoreboard });
+  match.oversLimit = 20;
+  const fullCard = buildScorecard(match, 1, allBalls, scoreboard);
+  expect(fullCard.extras.total).toBe(9);
+  expect(match.recentBalls.reduce((sum, b) => sum + b.extrasRuns, 0)).toBe(2);
+
+  await mockBaseApis(page, match, { scorecards: { 1: fullCard } });
+  await page.route("**/api/matches/demo/balls/page*", (route) =>
+    route.fulfill({ json: { balls: allBalls.slice(50, 76), hasMore: true, nextBefore: 51 } }));
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(origin);
+  const crease = page.getByLabel("Current players at the crease");
+  await expect(crease).toContainText("Extras: 9");
+
+  await page.getByRole("button", { name: "Scorecard" }).click();
+  const extrasCard = page.locator(".extras-card").filter({ hasText: "Extras" }).first();
+  await expect(extrasCard.locator("b")).toHaveText("9");
+
+  await page.getByRole("button", { name: "Load older deliveries" }).click();
+  await expect(page.getByRole("article", { name: /^Delivery 51,/ })).toBeVisible();
+  await expect(crease).toContainText("Extras: 9");
+  await expect(extrasCard.locator("b")).toHaveText("9");
+});
+
+test("UI-1 SCORE-1 R2 long partnership spanning past 24-ball cutoff displays complete partnership runs and balls", async ({ page }) => {
+  const allBalls: Ball[] = [
+    makeBall({ seq: 1, overNumber: 1, ballInOver: 1, strikerName: "Rohit", nonStrikerName: "Gill", runsOffBat: 1, totalRuns: 1 }),
+    makeBall({ seq: 2, overNumber: 1, ballInOver: 2, strikerName: "Gill", nonStrikerName: "Rohit", runsOffBat: 0, totalRuns: 0, isWicket: true, wicketType: "lbw", dismissedBatter: "Gill" }),
+  ];
+  for (let seq = 3; seq <= 32; seq += 1) {
+    const legal = seq - 1;
+    allBalls.push(makeBall({
+      seq,
+      overNumber: Math.floor(legal / 6) + 1,
+      ballInOver: (legal % 6) + 1,
+      strikerName: seq % 2 === 1 ? "Kohli" : "Rohit",
+      nonStrikerName: seq % 2 === 1 ? "Rohit" : "Kohli",
+      runsOffBat: seq % 5 === 0 ? 4 : 1,
+      totalRuns: seq % 5 === 0 ? 4 : 1,
+    }));
+  }
+  const partRuns = allBalls.slice(2).reduce((sum, b) => sum + b.totalRuns, 0);
+  expect(partRuns).toBeGreaterThan(24);
+  const scoreboard: Scoreboard = {
+    matchCycle: 1,
+    innings: 1,
+    throughSeq: 32,
+    battingTeam: "India",
+    bowlingTeam: "Australia",
+    runs: 1 + partRuns,
+    wickets: 1,
+    legalBalls: 32,
+    overs: formatOvers(32),
+    crr: Number((((1 + partRuns) * 6) / 32).toFixed(2)),
+    target: null,
+    requiredRate: null,
+    inningsComplete: false,
+    cycleComplete: false,
+    batters: [
+      { name: "Rohit", runs: 25, balls: 16, fours: 3, sixes: 0, strikeRate: 156.3, isOut: false },
+      { name: "Gill", runs: 0, balls: 1, fours: 0, sixes: 0, strikeRate: 0.0, isOut: true },
+      { name: "Kohli", runs: 1 + partRuns - 25, balls: 15, fours: 3, sixes: 0, strikeRate: 150.0, isOut: false },
+    ],
+    bowlers: [{ name: "Starc", legalBalls: 32, overs: formatOvers(32), runsConceded: 1 + partRuns, wickets: 1, economy: 9.0 }],
+  };
+  const match = makeMatch({ balls: allBalls, scoreboard });
+  match.oversLimit = 20;
+  const fullCard = buildScorecard(match, 1, allBalls, scoreboard);
+
+  await mockBaseApis(page, match, { scorecards: { 1: fullCard } });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(origin);
+  await expect(page.getByLabel("Current players at the crease")).toContainText(`P'ship: ${partRuns}(30)`);
+
+  await page.getByRole("button", { name: "Scorecard" }).click();
+  await expect(page.locator(".partnerships-card")).toContainText(`${partRuns} (30) *`);
+});
+
+test("UI-1 UI-3 SCORE-2 R2 chase with zero Innings 1 rows in recentBalls loads complete Innings 1 scorecard and handles 503 with Retry", async ({ page }) => {
+  const inn1Batters: Batter[] = Array.from({ length: 9 }, (_, i) => ({
+    name: `IND Batter ${i + 1}`,
+    runs: 10 + i,
+    balls: 12,
+    fours: 1,
+    sixes: 0,
+    strikeRate: Number((((10 + i) * 100) / 12).toFixed(1)),
+    isOut: i < 7,
+  }));
+  const inn1Bowlers: Bowler[] = [
+    { name: "Starc", legalBalls: 24, overs: "4.0", runsConceded: 35, wickets: 3, economy: 8.75 },
+    { name: "Cummins", legalBalls: 24, overs: "4.0", runsConceded: 32, wickets: 4, economy: 8.0 },
+  ];
+  const inn1Scoreboard: Scoreboard = {
+    matchCycle: 1,
+    innings: 1,
+    throughSeq: 126,
+    battingTeam: "India",
+    bowlingTeam: "Australia",
+    runs: 136,
+    wickets: 7,
+    legalBalls: 120,
+    overs: "20.0",
+    crr: 6.8,
+    target: null,
+    requiredRate: null,
+    inningsComplete: true,
+    cycleComplete: false,
+    batters: inn1Batters,
+    bowlers: inn1Bowlers,
+  };
+  const inn1Card: InningsScorecardResponse = {
+    matchId: "demo",
+    matchCycle: 1,
+    innings: 1,
+    throughSeq: 126,
+    available: true,
+    scoreboard: inn1Scoreboard,
+    extras: { none: 0, wide: 5, no_ball: 1, bye: 2, leg_bye: 2, total: 10 },
+    falls: Array.from({ length: 7 }, (_, i) => ({
+      seq: 15 + i * 14,
+      wicketNumber: i + 1,
+      batter: `IND Batter ${i + 1}`,
+      runs: 18 + i * 15,
+      overs: `${2 + i * 2}.1`,
+    })),
+    partnerships: [
+      { number: 1, innings: 1, batterA: "IND Batter 1", batterB: "IND Batter 2", runs: 18, balls: 13, batterARuns: 10, batterBRuns: 6, extras: 2, isActive: false },
+    ],
+    overTotals: Array.from({ length: 20 }, (_, i) => ({
+      over: i + 1,
+      innings: 1 as const,
+      runs: 6,
+      wickets: i < 7 ? 1 : 0,
+      legalBalls: 6,
+      complete: true,
+      cumulativeRuns: (i + 1) * 6 + 16,
+      cumulativeWickets: Math.min(7, i + 1),
+      runRate: 6.8,
+    })),
+    scoringMix: { dots: 40, onesTwosThrees: 55, fours: 9, sixes: 2, extras: 10 },
+    activeCrease: null,
+  };
+
+  // Innings 2 has 50 deliveries (seq 127..176); recentBalls only holds seq 153..176 (0 Innings 1 rows!)
+  const inn2Balls: Ball[] = [];
+  let legal2 = 0;
+  for (let seq = 127; seq <= 176; seq += 1) {
+    // 1 wide before window (seq 130) + 3 wides inside window (seq 160, 165, 170) => 4 total extras
+    const isWide = seq === 130 || seq === 160 || seq === 165 || seq === 170;
+    const overNumber = Math.floor(legal2 / 6) + 1;
+    const ballInOver = isWide ? (legal2 % 6) : ((legal2 % 6) + 1);
+    if (!isWide) legal2 += 1;
+    inn2Balls.push(makeBall({
+      seq,
+      innings: 2,
+      overNumber,
+      ballInOver: Math.max(1, ballInOver),
+      isLegal: !isWide,
+      strikerName: "Warner",
+      nonStrikerName: "Head",
+      bowlerName: "Bumrah",
+      runsOffBat: isWide ? 0 : 1,
+      extrasRuns: isWide ? 1 : 0,
+      extrasType: isWide ? "wide" : "none",
+      totalRuns: 1,
+    }));
+  }
+  const inn2Scoreboard: Scoreboard = {
+    matchCycle: 1,
+    innings: 2,
+    throughSeq: 176,
+    battingTeam: "Australia",
+    bowlingTeam: "India",
+    runs: 50,
+    wickets: 0,
+    legalBalls: legal2,
+    overs: formatOvers(legal2),
+    crr: Number(((50 * 6) / legal2).toFixed(2)),
+    target: 137,
+    requiredRate: Number((((137 - 50) * 6) / (120 - legal2)).toFixed(2)),
+    inningsComplete: false,
+    cycleComplete: false,
+    batters: [
+      { name: "Warner", runs: 46, balls: 46, fours: 0, sixes: 0, strikeRate: 100.0, isOut: false },
+      { name: "Head", runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0.0, isOut: false },
+    ],
+    bowlers: [{ name: "Bumrah", legalBalls: legal2, overs: formatOvers(legal2), runsConceded: 50, wickets: 0, economy: 6.5 }],
+  };
+  const match = makeMatch({ balls: inn2Balls, scoreboard: inn2Scoreboard });
+  match.oversLimit = 20;
+  const inn2Card = buildScorecard(match, 2, inn2Balls, inn2Scoreboard);
+  expect(inn2Card.extras.total).toBe(4);
+  expect(match.recentBalls.filter((b) => b.innings === 1)).toHaveLength(0);
+  expect(match.recentBalls.reduce((sum, b) => sum + b.extrasRuns, 0)).toBe(3);
+
+  let failFirstInn1 = true;
+  await mockBaseApis(page, match, { scorecards: { 2: inn2Card } });
+  await page.route("**/api/matches/demo/scorecard*", (route) => {
+    const url = new URL(route.request().url());
+    const inn = Number(url.searchParams.get("innings"));
+    if (inn === 1) {
+      if (failFirstInn1) {
+        failFirstInn1 = false;
+        return route.fulfill({ status: 503, json: { error: "Temporary outage" } });
+      }
+      return route.fulfill({ json: inn1Card });
+    }
+    return route.fulfill({ json: inn2Card });
+  });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(origin);
+  await expect(page.getByLabel("Current players at the crease")).toContainText("Extras: 4");
+  await expect(page.locator(".prev-innings-line")).toContainText("India 136 (1st inn)");
+
+  await page.getByRole("button", { name: "Scorecard" }).click();
+  await page.getByRole("button", { name: "Innings 1" }).click();
+
+  // First fetch returned 503: show explicit unavailable + Retry, NEVER 0 batters / 0 extras.
+  const details = page.locator("#scorecard-details");
+  await expect(details.getByText(/Complete scorecard unavailable/)).toBeVisible();
+  await expect(details.getByRole("table", { name: /^Batting/ })).toHaveCount(0);
+  await expect(details.locator(".extras-card")).toHaveCount(0);
+
+  await details.getByRole("button", { name: "Retry" }).click();
+  await expect(details.getByRole("table", { name: "Batting · India" }).locator("tbody tr")).toHaveCount(9);
+  await expect(details.locator(".extras-card").first().locator("b")).toHaveText("10");
+  await expect(details.locator(".fow-list li")).toHaveCount(7);
+  await expect(page.locator(".prev-innings-line")).toContainText("India 136/7 (20.0 ov)");
+
+  await details.getByRole("button", { name: /Charts/i }).click();
+  await expect(details.getByRole("img", { name: /Runs per over bar chart for India · Innings 1/i })).toBeVisible();
+});
+
+test("UI-3 BONUS-1 R2 offline legacy snapshot without scorecard avoids fake zeros and late stale response cannot overwrite WS-advanced scorecard", async ({ page, context }) => {
+  const allBalls: Ball[] = [];
+  let legal = 0;
+  for (let seq = 1; seq <= 30; seq += 1) {
+    const isWide = seq <= 4 || seq === 28; // 5 total, only 1 in recentBalls (seq 7..30)
+    const overNumber = Math.floor(legal / 6) + 1;
+    const ballInOver = isWide ? (legal % 6) : ((legal % 6) + 1);
+    if (!isWide) legal += 1;
+    allBalls.push(makeBall({
+      seq,
+      overNumber,
+      ballInOver: Math.max(1, ballInOver),
+      isLegal: !isWide,
+      strikerName: "Kohli",
+      nonStrikerName: "Rohit",
+      bowlerName: "Starc",
+      runsOffBat: isWide ? 0 : 1,
+      extrasRuns: isWide ? 1 : 0,
+      extrasType: isWide ? "wide" : "none",
+      totalRuns: 1,
+    }));
+  }
+  const sb30: Scoreboard = {
+    matchCycle: 1,
+    innings: 1,
+    throughSeq: 30,
+    battingTeam: "India",
+    bowlingTeam: "Australia",
+    runs: 30,
+    wickets: 0,
+    legalBalls: legal,
+    overs: formatOvers(legal),
+    crr: Number(((30 * 6) / legal).toFixed(2)),
+    target: null,
+    requiredRate: null,
+    inningsComplete: false,
+    cycleComplete: false,
+    batters: [
+      { name: "Kohli", runs: 25, balls: 25, fours: 0, sixes: 0, strikeRate: 100.0, isOut: false },
+      { name: "Rohit", runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0.0, isOut: false },
+    ],
+    bowlers: [{ name: "Starc", legalBalls: legal, overs: formatOvers(legal), runsConceded: 30, wickets: 0, economy: 7.2 }],
+  };
+  const match30 = makeMatch({ balls: allBalls, scoreboard: sb30 });
+  match30.oversLimit = 20;
+  const card30 = buildScorecard(match30, 1, allBalls, sb30);
+  expect(card30.extras.total).toBe(5);
+
+  // Seed legacy IndexedDB record (no scorecards field) and wait for the SW shell so offline reopen works.
+  await page.goto(origin);
+  await expect.poll(async () => page.evaluate(async () => {
+    const registration = await navigator.serviceWorker.getRegistration();
+    return registration?.active?.state === "activated";
+  }), { timeout: 15_000 }).toBe(true);
+  await page.evaluate(async (savedMatch) => {
+    await new Promise<void>((resolve, reject) => {
+      const open = indexedDB.open("krikbuzz-public-score", 1);
+      open.onupgradeneeded = () => open.result.createObjectStore("snapshots");
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction("snapshots", "readwrite");
+        tx.objectStore("snapshots").put({ version: 1, match: savedMatch, savedAt: Date.now() }, savedMatch.id);
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => { db.close(); reject(tx.error); };
+      };
+    });
+  }, match30);
+
+  // Online load with controlled WS & delayed stale retry response.
+  let sendWs!: (payload: unknown) => void;
+  let isOffline = true;
+  let holdStale = false;
+  let scorecardCalls = 0;
+  let offlineScorecardCalls = 0;
+  let releaseStale!: () => void;
+  const staleHeld = new Promise<void>((resolve) => { releaseStale = resolve; });
+  await page.routeWebSocket("**/ws?*", (socket) => {
+    socket.send(JSON.stringify({ type: "synced", matchId: match30.id, throughSeq: 30 }));
+    sendWs = (payload) => socket.send(JSON.stringify(payload));
+  });
+  await page.route("**/api/matches", (route) => route.fulfill({ json: [match30] }));
+  await page.route("**/api/matches/demo/scorecard*", async (route) => {
+    if (isOffline) {
+      offlineScorecardCalls += 1;
+      return route.abort("internetdisconnected");
+    }
+    scorecardCalls += 1;
+    if (!holdStale) {
+      return route.fulfill({ json: card30 });
+    }
+    await staleHeld;
+    return route.fulfill({ json: card30 }).catch(() => undefined);
+  });
+  await page.route("**/api/matches/demo/leaderboard*", (route) => route.fulfill({ json: [] }));
+  await page.route("**/api/matches/demo/chat*", (route) => route.fulfill({ json: { messages: [] } }));
+  await page.route("**/api/matches/demo/summaries*", (route) => route.fulfill({ json: { summaries: [] } }));
+  await page.route("**/api/ai/status", (route) => route.fulfill({ json: { mode: "real", status: "available", label: "Live AI" } }));
+
+  // First verify offline legacy snapshot state before letting online fetch write scorecards.
+  await context.setOffline(true);
+  await page.goto(origin, { waitUntil: "domcontentloaded" });
+  const crease = page.getByLabel("Current players at the crease");
+  await expect(crease).toContainText("Extras: —");
+  await page.getByRole("button", { name: "Scorecard" }).click();
+  await expect(page.locator("#scorecard-details")).toContainText("Complete scorecard unavailable offline");
+  await expect(page.locator("#scorecard-details").getByRole("table", { name: /^Batting/ })).toHaveCount(0);
+  expect(offlineScorecardCalls).toBe(0);
+
+  // Now go online, wait for scorecard 30 to load, trigger a delayed fetch at seq 30, advance via WS to seq 31 (6 extras).
+  isOffline = false;
+  await context.setOffline(false);
+  await page.goto(origin);
+  await expect(page.getByRole("region", { name: "Live scoreboard" }).getByText("Live", { exact: true })).toBeVisible();
+  await expect(crease).toContainText("Extras: 5");
+  await page.getByRole("button", { name: "Scorecard" }).click();
+  await expect(page.locator(".extras-card").first().locator("b")).toHaveText("5");
+
+  // Reconnect triggers a delayed /scorecard fetch (held at seq 30).
+  holdStale = true;
+  const callsBeforeReconnect = scorecardCalls;
+  await page.evaluate(() => { window.dispatchEvent(new Event("online")); });
+  await expect.poll(() => scorecardCalls).toBeGreaterThan(callsBeforeReconnect);
+
+  // Advance live via WS ball 31 (wide extra => 6 total extras).
+  const ball31 = makeBall({
+    seq: 31,
+    overNumber: Math.floor(legal / 6) + 1,
+    ballInOver: Math.max(1, legal % 6),
+    isLegal: false,
+    strikerName: "Kohli",
+    nonStrikerName: "Rohit",
+    bowlerName: "Starc",
+    runsOffBat: 0,
+    extrasRuns: 1,
+    extrasType: "wide",
+    totalRuns: 1,
+  });
+  const sb31: Scoreboard = {
+    ...sb30,
+    throughSeq: 31,
+    runs: 31,
+    crr: Number(((31 * 6) / legal).toFixed(2)),
+    bowlers: [{ ...sb30.bowlers[0]!, runsConceded: 31 }],
+  };
+  sendWs({
+    type: "ball",
+    matchId: "demo",
+    seq: 31,
+    serverTimestamp: ball31.serverTimestamp,
+    ball: ball31,
+    scoreboard: sb31,
+    nextPrediction: { matchCycle: 1, innings: 1, over: 6 },
+  });
+  await expect(crease).toContainText("Extras: 6");
+
+  // Release the stale seq-30 HTTP response and verify it does NOT overwrite seq-31 (6 extras).
+  releaseStale();
+  await page.waitForTimeout(150);
+  await expect(crease).toContainText("Extras: 6");
+  await expect(page.locator(".extras-card").first().locator("b")).toHaveText("6");
 });

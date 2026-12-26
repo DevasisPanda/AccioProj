@@ -15,6 +15,7 @@ import {
   parseBefore,
   parseLimit,
   parseCycle,
+  parseInnings,
   type Summary,
   type User,
 } from '@krikbuzz/contracts';
@@ -24,7 +25,7 @@ import type { AppConfig } from '../../../infra/config.js';
 import { createAuth } from './auth/index.js';
 import { errorHandler, HttpError } from './errors.js';
 import { appendBall } from './matches/append.js';
-import { getMatch, listMatches, readBallsPage, sequence, streamBalls } from './matches/read.js';
+import { getMatch, listMatches, readBallsPage, readInningsScorecard, sequence, streamBalls } from './matches/read.js';
 import { leaderboard, personalRank, predictionHistory, submitPrediction } from './predictions/index.js';
 import { makeLimiter, postChat, readChat } from './chat/index.js';
 import type { HubMetrics } from './realtime/hub.js';
@@ -159,6 +160,11 @@ export function createApp(
   });
   app.use('/api/auth', auth.router);
   app.get('/api/matches', async (_req, res) => res.json(await listMatches(pool)));
+  app.get('/api/matches/:id/scorecard', async (req, res) => {
+    const cycle = parseCycle(req.query.cycle);
+    const innings = parseInnings(req.query.innings);
+    res.json(await readInningsScorecard(pool, String(req.params.id), cycle, innings));
+  });
   app.get('/api/matches/:id/balls/page', async (req, res) => {
     const before = parseBefore(req.query.before);
     const limit = parseLimit(req.query.limit);

@@ -1,11 +1,12 @@
 import {
-  BallsPageResponseSchema, BallsResponseSchema, ChatHistoryResponseSchema, LeaderboardResponseSchema,
-  MatchesResponseSchema, MatchEventSchema, SummariesResponseSchema,
-  type Ball, type Leader, type Match, type Message, type Summary,
+  BallsPageResponseSchema, BallsResponseSchema, ChatHistoryResponseSchema, InningsScorecardResponseSchema,
+  LeaderboardResponseSchema, MatchesResponseSchema, MatchEventSchema, SummariesResponseSchema,
+  type Ball, type Innings, type InningsScorecardResponse, type Leader, type Match, type Message, type Summary,
 } from "@krikbuzz/contracts";
+import { advanceInningsScorecard } from "@krikbuzz/cricket";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, errorText, request } from "./http.js";
-import { readSaved, savePublic } from "./offlineStore.js";
+import { readSaved, savePublic, type ScorecardsMap } from "./offlineStore.js";
 
 export type Connection = "loading" | "reconnecting" | "syncing" | "live" | "offline" | "error";
 export type PanelStatus = "idle" | "loading" | "loaded" | "stale" | "retrying" | "error";
@@ -38,9 +39,27 @@ function mergeSummaries(previous: Summary[], incoming: Summary[]): Summary[] {
   ])).values()].sort((a, b) => a.throughSeq - b.throughSeq).slice(-16);
 }
 
+function isScorecardFreshForMatch(
+  scorecard: InningsScorecardResponse | undefined,
+  match: Match,
+  innings: Innings,
+): boolean {
+  if (!scorecard || scorecard.matchId !== match.id || scorecard.matchCycle !== match.matchCycle || scorecard.innings !== innings) {
+    return false;
+  }
+  if (innings === 1 && match.currentInnings === 2) {
+    return scorecard.available && scorecard.scoreboard !== null && scorecard.scoreboard.inningsComplete;
+  }
+  return scorecard.available
+    ? scorecard.throughSeq === match.scoreboard.throughSeq
+    : match.scoreboard.throughSeq === 0;
+}
+
 export function useMatch(matchId: string) {
   const [match, setMatch] = useState<Match | null>(null);
   const [feed, setFeed] = useState<Ball[]>([]);
+  const [scorecards, setScorecards] = useState<ScorecardsMap>({});
+  const [scorecardStates, setScorecardStates] = useState<Partial<Record<Innings, PanelState>>>({});
   const [messages, setMessages] = useState<Message[]>([]);
   const [leaders, setLeaders] = useState<Leader[]>([]);
   const [summaries, setSummaries] = useState<Summary[]>([]);
@@ -60,6 +79,9 @@ export function useMatch(matchId: string) {
 
   const matchRef = useRef<Match | null>(null);
   const feedRef = useRef<Ball[]>([]);
+  const scorecardsRef = useRef<ScorecardsMap>({});
+  const scorecardStatesRef = useRef<Partial<Record<Innings, PanelState>>>({});
+  const updatedAtRef = useRef<number | null>(null);
   const leadersStateRef = useRef<PanelState>(initialPanel);
   const messagesStateRef = useRef<PanelState>(initialPanel);
   const summariesStateRef = useRef<PanelState>(initialPanel);
@@ -72,6 +94,8 @@ export function useMatch(matchId: string) {
   const retryMessagesRef = useRef<() => void>(() => undefined);
   const retrySummariesRef = useRef<() => void>(() => undefined);
   const loadPreviousSummariesRef = useRef<(cycle: number) => Promise<void>>(async () => undefined);
+  const loadScorecardRef = useRef<(innings: Innings) => void>(() => undefined);
+  const retryScorecardRef = useRef<(innings: Innings) => void>(() => undefined);
   const olderAbortRef = useRef<AbortController | null>(null);
   const olderBusyRef = useRef(false);
 
@@ -88,6 +112,9 @@ export function useMatch(matchId: string) {
     }
   }, []);
 
+  const loadScorecard = useCallback((innings: Innings) => loadScorecardRef.current(innings), []);
+  const retryScorecard = useCallback((innings: Innings) => retryScorecardRef.current(innings), []);
+
   useEffect(() => {
     let active = true;
     let socket: WebSocket | null = null;
@@ -99,6 +126,9 @@ export function useMatch(matchId: string) {
     let boardThrough = -1;
     let boardGeneration = 0;
     let syncedAt = 0;
+    let scorecardNeedsRevalidate = false;
+    const scorecardGen: Record<Innings, number> = { 1: 0, 2: 0 };
+    const scorecardInFlightKey: Partial<Record<Innings, string>> = {};
     const patchMap = new Map<number, string>();
     const abort = new AbortController();
     const base = `/api/matches/${encodeURIComponent(matchId)}`;
@@ -111,11 +141,15 @@ export function useMatch(matchId: string) {
 
     matchRef.current = null;
     feedRef.current = [];
+    scorecardsRef.current = {};
+    scorecardStatesRef.current = {};
+    updatedAtRef.current = null;
     leadersStateRef.current = initialPanel;
     messagesStateRef.current = initialPanel;
     summariesStateRef.current = initialPanel;
 
-    setMatch(null); setFeed([]); setMessages([]); setLeaders([]); setSummaries([]);
+    setMatch(null); setFeed([]); setScorecards({}); setScorecardStates({});
+    setMessages([]); setLeaders([]); setSummaries([]);
     setLeadersState(initialPanel); setMessagesState(initialPanel); setSummariesState(initialPanel);
     setConnection("loading"); setError(""); setAnnouncement(""); setWicket("");
     setUpdatedAt(null); setOlderError(""); setLoadingOlder(false); setHasMoreOlder(true);
@@ -129,6 +163,32 @@ export function useMatch(matchId: string) {
       setter(next);
     }
 
+    function setScorecardsMap(next: ScorecardsMap) {
+      scorecardsRef.current = next;
+      setScorecards(next);
+    }
+
+    function setScorecardState(innings: Innings, next: PanelState) {
+      const updated = { ...scorecardStatesRef.current, [innings]: next };
+      scorecardStatesRef.current = updated;
+      setScorecardStates(updated);
+    }
+
+    function invalidateScorecards(targets: readonly Innings[]) {
+      const nextCards: ScorecardsMap = { ...scorecardsRef.current };
+      const nextStates: Partial<Record<Innings, PanelState>> = { ...scorecardStatesRef.current };
+      for (const innings of targets) {
+        scorecardGen[innings] += 1;
+        delete scorecardInFlightKey[innings];
+        delete nextCards[innings];
+        delete nextStates[innings];
+      }
+      scorecardsRef.current = nextCards;
+      scorecardStatesRef.current = nextStates;
+      setScorecards(nextCards);
+      setScorecardStates(nextStates);
+    }
+
     function applyFeed(incoming: Ball[], replace = false) {
       const patched = incoming.map((ball) => ({ ...ball, commentary: patchMap.get(ball.seq) ?? ball.commentary }));
       const prior = replace ? [] : feedRef.current;
@@ -139,8 +199,95 @@ export function useMatch(matchId: string) {
 
     function applyMatch(next: Match, freshness = next.recentBalls.at(-1)?.serverTimestamp ?? Date.now(), cache = true) {
       matchRef.current = next;
+      updatedAtRef.current = freshness;
       setMatch(next); setUpdatedAt(freshness);
-      if (cache) savePublic(next, freshness);
+      if (cache) savePublic(next, freshness, scorecardsRef.current);
+    }
+
+    async function loadScorecard(
+      innings: Innings,
+      requestedCycle?: number,
+      opts: { force?: boolean; allowCatchup?: boolean } = {},
+    ) {
+      const scope = matchRef.current;
+      if (!scope || !active) return;
+      const cycle = requestedCycle ?? scope.matchCycle;
+      if (cycle !== scope.matchCycle || !navigator.onLine) return;
+      const force = opts.force ?? false;
+      const allowCatchup = opts.allowCatchup ?? true;
+      const targetSeq = innings === scope.currentInnings ? scope.scoreboard.throughSeq : -1;
+      const requestKey = `${cycle}:${innings}:${targetSeq}`;
+      if (!force && scorecardInFlightKey[innings] === requestKey) return;
+      if (!force && isScorecardFreshForMatch(scorecardsRef.current[innings], scope, innings)) return;
+
+      const gen = ++scorecardGen[innings];
+      scorecardInFlightKey[innings] = requestKey;
+      const prev = scorecardStatesRef.current[innings] ?? initialPanel;
+      const hasSameCycleCard = scorecardsRef.current[innings]?.matchCycle === cycle;
+      setScorecardState(innings, {
+        ...prev,
+        status: (prev.lastLoadedAt && hasSameCycleCard) || prev.status === "error" ? "retrying" : "loading",
+        error: "",
+      });
+
+      try {
+        const incoming = await request(
+          `${base}/scorecard?cycle=${cycle}&innings=${innings}`,
+          InningsScorecardResponseSchema,
+          options,
+        );
+        if (!active || abort.signal.aborted || gen !== scorecardGen[innings]) return;
+        const current = matchRef.current;
+        if (!current || current.matchCycle !== cycle) return;
+        if (incoming.matchId !== matchId || incoming.matchCycle !== cycle || incoming.innings !== innings) return;
+
+        const existing = scorecardsRef.current[innings];
+        const sameScope = existing && existing.matchCycle === cycle && existing.innings === innings ? existing : undefined;
+        if (sameScope?.available) {
+          // Never regress a newer WS-advanced scorecard or replace it with an unavailable response.
+          if ((!incoming.available && sameScope.throughSeq > 0) || incoming.throughSeq < sameScope.throughSeq) {
+            setScorecardState(innings, {
+              status: isScorecardFreshForMatch(sameScope, current, innings) ? "loaded" : "stale",
+              error: "",
+              lastLoadedAt: scorecardStatesRef.current[innings]?.lastLoadedAt ?? Date.now(),
+            });
+            return;
+          }
+        }
+
+        const nextCards: ScorecardsMap = { ...scorecardsRef.current, [innings]: incoming };
+        setScorecardsMap(nextCards);
+        savePublic(current, updatedAtRef.current ?? Date.now(), nextCards);
+
+        if (isScorecardFreshForMatch(incoming, current, innings)) {
+          setScorecardState(innings, { status: "loaded", error: "", lastLoadedAt: Date.now() });
+        } else if (innings === current.currentInnings && incoming.available && incoming.throughSeq < current.scoreboard.throughSeq) {
+          setScorecardState(innings, { status: "stale", error: "", lastLoadedAt: Date.now() });
+          // Bounded single follow-up fetch when WS advanced while the HTTP snapshot was in flight.
+          if (allowCatchup) void loadScorecard(innings, cycle, { force: true, allowCatchup: false });
+        } else if (!incoming.available) {
+          setScorecardState(innings, {
+            status: "error",
+            error: "Complete scorecard is not available yet.",
+            lastLoadedAt: scorecardStatesRef.current[innings]?.lastLoadedAt ?? null,
+          });
+        } else {
+          setScorecardState(innings, { status: "stale", error: "", lastLoadedAt: Date.now() });
+        }
+      } catch (failure) {
+        if (!active || abort.signal.aborted || gen !== scorecardGen[innings]) return;
+        const current = matchRef.current;
+        if (!current || current.matchCycle !== cycle) return;
+        const existing = scorecardsRef.current[innings];
+        const hasCurrentCycle = Boolean(existing && existing.matchCycle === cycle && existing.available);
+        setScorecardState(innings, {
+          status: hasCurrentCycle ? "stale" : "error",
+          error: errorText(failure),
+          lastLoadedAt: scorecardStatesRef.current[innings]?.lastLoadedAt ?? null,
+        });
+      } finally {
+        if (gen === scorecardGen[innings]) delete scorecardInFlightKey[innings];
+      }
     }
 
     async function getSnapshot() {
@@ -261,12 +408,18 @@ export function useMatch(matchId: string) {
     }
 
     async function refreshSide() {
-      if (!matchRef.current || !active) return;
+      const scope = matchRef.current;
+      if (!scope || !active) return;
+      const curInnings = scope.currentInnings;
+      const targetKey = `${scope.matchCycle}:${curInnings}:${scope.scoreboard.throughSeq}`;
+      const forceScorecard = (syncedAt > 1 || scorecardNeedsRevalidate) && scorecardInFlightKey[curInnings] !== targetKey;
+      scorecardNeedsRevalidate = false;
       await Promise.allSettled([
         loadLeaders(),
         loadMessages(),
         loadSummaries(),
         refreshSnapshotSlice(),
+        loadScorecard(curInnings, scope.matchCycle, { force: forceScorecard }),
       ]);
     }
 
@@ -275,6 +428,8 @@ export function useMatch(matchId: string) {
     retryMessagesRef.current = () => void loadMessages();
     retrySummariesRef.current = () => void loadSummaries();
     loadPreviousSummariesRef.current = loadPreviousSummaries;
+    loadScorecardRef.current = (innings: Innings) => void loadScorecard(innings, matchRef.current?.matchCycle, { force: false });
+    retryScorecardRef.current = (innings: Innings) => void loadScorecard(innings, matchRef.current?.matchCycle, { force: true });
 
     function schedule() {
       if (!active || retryTimer) return;
@@ -303,6 +458,9 @@ export function useMatch(matchId: string) {
           applyFeed(snapshot.recentBalls, true);
           applyMatch(snapshot);
           setHasMoreOlder((snapshot.recentBalls[0]?.seq ?? 1) > 1);
+          void loadScorecard(snapshot.currentInnings, snapshot.matchCycle, { force: false });
+        } else if (!isScorecardFreshForMatch(scorecardsRef.current[matchRef.current.currentInnings], matchRef.current, matchRef.current.currentInnings)) {
+          void loadScorecard(matchRef.current.currentInnings, matchRef.current.matchCycle, { force: false });
         }
         if (!active) return;
         const current = matchRef.current!;
@@ -325,15 +483,57 @@ export function useMatch(matchId: string) {
             if (event.seq <= state.latestSeq) return;
             if (event.seq !== state.latestSeq + 1) { ws.close(); return; }
             const changedCycle = event.ball.matchCycle !== state.matchCycle;
+            const changedInnings = !changedCycle && event.ball.innings !== state.currentInnings;
+            let needsScorecardFetch = false;
             if (changedCycle) {
               boardThrough = -1; boardGeneration++; setLeaders([]);
               void loadPreviousSummaries(state.matchCycle);
+              invalidateScorecards([1, 2]);
+              needsScorecardFetch = true;
+            } else if (changedInnings) {
+              const firstCard = scorecardsRef.current[1];
+              const keepFirst = Boolean(
+                firstCard
+                && firstCard.matchCycle === event.ball.matchCycle
+                && firstCard.available
+                && firstCard.scoreboard?.inningsComplete,
+              );
+              invalidateScorecards(keepFirst ? [2] : [1, 2]);
+              needsScorecardFetch = true;
+            } else {
+              const currentSc = scorecardsRef.current[event.ball.innings];
+              if (currentSc && currentSc.matchCycle === event.ball.matchCycle && currentSc.available && currentSc.throughSeq === event.seq - 1) {
+                const nextSc = advanceInningsScorecard(currentSc, event.ball, event.scoreboard, state.oversLimit);
+                if (nextSc) {
+                  setScorecardsMap({ ...scorecardsRef.current, [event.ball.innings]: nextSc });
+                  setScorecardState(event.ball.innings, { status: "loaded", error: "", lastLoadedAt: Date.now() });
+                } else {
+                  setScorecardState(event.ball.innings, {
+                    status: "stale",
+                    error: "",
+                    lastLoadedAt: scorecardStatesRef.current[event.ball.innings]?.lastLoadedAt ?? null,
+                  });
+                  needsScorecardFetch = true;
+                }
+              } else if (currentSc && currentSc.matchCycle === event.ball.matchCycle) {
+                setScorecardState(event.ball.innings, {
+                  status: "stale",
+                  error: "",
+                  lastLoadedAt: scorecardStatesRef.current[event.ball.innings]?.lastLoadedAt ?? null,
+                });
+                needsScorecardFetch = !scorecardInFlightKey[event.ball.innings];
+              } else {
+                needsScorecardFetch = !scorecardInFlightKey[event.ball.innings];
+              }
             }
             applyFeed([event.ball]);
-            const latest = feedRef.current.filter((ball) => ball.seq <= event.seq).slice(-24);
             applyMatch({ ...state, latestSeq: event.seq, matchCycle: event.ball.matchCycle,
-              currentInnings: event.ball.innings, scoreboard: event.scoreboard, recentBalls: latest,
+              currentInnings: event.ball.innings, scoreboard: event.scoreboard,
+              recentBalls: feedRef.current.filter((ball) => ball.seq <= event.seq).slice(-24),
               nextPrediction: event.nextPrediction });
+            if (needsScorecardFetch) {
+              void loadScorecard(event.ball.innings, event.ball.matchCycle, { force: false });
+            }
             if (changedCycle || event.scoreboard.inningsComplete || event.ball.ballInOver === 6) {
               setBoardRevision((value) => value + 1);
             }
@@ -382,8 +582,10 @@ export function useMatch(matchId: string) {
               if (!active) return;
               if (!fresh) { setConnection("error"); setError("This match is unavailable."); return; }
               if (fresh.latestSeq < (matchRef.current?.latestSeq ?? 0)) {
+                invalidateScorecards([1, 2]);
                 applyFeed(fresh.recentBalls, true); applyMatch(fresh);
                 setHasMoreOlder((fresh.recentBalls[0]?.seq ?? 1) > 1);
+                void loadScorecard(fresh.currentInnings, fresh.matchCycle, { force: false });
               }
             } catch { /* retry below */ }
           } else if (event.code === 1008) {
@@ -412,6 +614,22 @@ export function useMatch(matchId: string) {
     void readSaved(matchId).then((saved) => {
       if (!active) return;
       if (saved) {
+        const restoredCards = saved.scorecards ?? {};
+        const restoredStates: Partial<Record<Innings, PanelState>> = {};
+        for (const innings of [1, 2] as const) {
+          const card = restoredCards[innings];
+          if (card) {
+            restoredStates[innings] = {
+              status: isScorecardFreshForMatch(card, saved.match, innings) ? "loaded" : "stale",
+              error: "",
+              lastLoadedAt: saved.savedAt,
+            };
+          }
+        }
+        setScorecardsMap(restoredCards);
+        scorecardStatesRef.current = restoredStates;
+        setScorecardStates(restoredStates);
+        scorecardNeedsRevalidate = Boolean(restoredCards[saved.match.currentInnings]);
         applyFeed(saved.match.recentBalls, true);
         applyMatch(saved.match, saved.savedAt, false);
         setHasMoreOlder((saved.match.recentBalls[0]?.seq ?? 1) > 1);
@@ -478,7 +696,7 @@ export function useMatch(matchId: string) {
   }
 
   return {
-    match, feed, messages, leaders, summaries,
+    match, feed, scorecards, scorecardStates, messages, leaders, summaries,
     leadersState, messagesState, summariesState,
     connection, error, updatedAt, announcement, wicket, syncRevision, boardRevision,
     retry: () => retryRef.current(),
@@ -487,6 +705,8 @@ export function useMatch(matchId: string) {
     retryMessages: () => retryMessagesRef.current(),
     retrySummaries: () => retrySummariesRef.current(),
     loadPreviousSummaries: (cycle: number) => loadPreviousSummariesRef.current(cycle),
+    loadScorecard,
+    retryScorecard,
     acceptMessage, older, loadingOlder, olderError, hasMoreOlder,
   };
 }

@@ -2,9 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   initialState, applyDelivery, computeScorecard, generateDelivery, getNextPrediction, prepareNextDelivery,
   getMatchResult, computeExtras, computeFallOfWickets, computePartnerships, computeOverTotals,
+  computeScoringMix, predictNextCrease, advanceInningsScorecard,
   type Delivery, type MatchContext,
 } from '@krikbuzz/cricket';
-import { BallSchema, ScoreboardSchema } from '@krikbuzz/contracts';
+import { BallSchema, ScoreboardSchema, type Ball, type InningsScorecardResponse } from '@krikbuzz/contracts';
 
 const context: MatchContext = {
   matchId: 'demo', teamA: 'India', teamB: 'Australia', oversLimit: 2,
@@ -266,5 +267,81 @@ describe('BUG-06 terminal match results and cricket derivation helpers', () => {
     expect(computeOverTotals(firstOver, 2)).toEqual([
       { over: 1, innings: 1, runs: 12, wickets: 1, legalBalls: 6, complete: true, cumulativeRuns: 12, cumulativeWickets: 1, runRate: 12 },
     ]);
+  });
+
+  it('SCORE-1 predictNextCrease and advanceInningsScorecard match applyDelivery exactly across wickets, run-outs, and ball six', () => {
+    // 1. F1 every ball: predictNextCrease must agree with authoritative striker/nonStriker/bowler.
+    let state = initialState(context);
+    const wireBalls: Ball[] = [];
+    for (const d of firstOver) {
+      const transition = applyDelivery(state, d);
+      const wireBall: Ball = {
+        ...d,
+        id: `b-${d.seq}`,
+        commentary: null,
+        createdAt: '2026-12-26T00:00:00.000Z',
+        serverTimestamp: 1766707200000 + d.seq * 1000,
+      };
+      wireBalls.push(wireBall);
+      const predicted = predictNextCrease(wireBall, transition.scoreboard);
+      expect(predicted).toEqual({
+        strikerName: transition.state.strikerName,
+        nonStrikerName: transition.state.nonStrikerName,
+        bowlerName: transition.overComplete ? null : transition.state.bowlerName,
+      });
+      state = transition.state;
+    }
+
+    // 2. Non-striker run-out after an odd run swaps ends before replacing the dismissed batter.
+    const roState0 = initialState(context);
+    const roBall: Delivery = firstOverDelivery(1, 'A', 'B', 1, 1, 0, 'none', 'run_out');
+    roBall.dismissedBatter = 'B';
+    const roTransition = applyDelivery(roState0, roBall);
+    expect(predictNextCrease(roBall, roTransition.scoreboard)).toEqual({
+      strikerName: roTransition.state.strikerName,
+      nonStrikerName: roTransition.state.nonStrikerName,
+      bowlerName: roTransition.state.bowlerName,
+    });
+    expect(roTransition.state.strikerName).toBe('C');
+    expect(roTransition.state.nonStrikerName).toBe('A');
+
+    // 3. Unknown replacement batter hides striker star (returns null strikerName).
+    expect(predictNextCrease(roBall, {
+      ...roTransition.scoreboard,
+      batters: roTransition.scoreboard.batters.filter((b) => b.name !== 'C'),
+    })).toEqual({ strikerName: null, nonStrikerName: 'A', bowlerName: 'Z' });
+
+    // 4. Incremental advanceInningsScorecard matches full recomputation step-by-step on F1.
+    let inc: InningsScorecardResponse = {
+      matchId: 'demo',
+      matchCycle: 1,
+      innings: 1,
+      throughSeq: 0,
+      available: true,
+      scoreboard: null,
+      extras: { none: 0, wide: 0, no_ball: 0, bye: 0, leg_bye: 0, total: 0 },
+      falls: [],
+      partnerships: [],
+      overTotals: [],
+      scoringMix: { dots: 0, onesTwosThrees: 0, fours: 0, sixes: 0, extras: 0 },
+      activeCrease: null,
+    };
+    let fold = initialState(context);
+    for (const [idx, wb] of wireBalls.entries()) {
+      const tr = applyDelivery(fold, firstOver[idx]!);
+      const next = advanceInningsScorecard(inc, wb, tr.scoreboard, 2);
+      expect(next).not.toBeNull();
+      inc = next!;
+      const prefix = wireBalls.slice(0, idx + 1);
+      const ex = computeExtras(prefix);
+      expect(inc.extras).toEqual({ ...ex, total: ex.wide + ex.no_ball + ex.bye + ex.leg_bye });
+      expect(inc.falls).toEqual(computeFallOfWickets(prefix));
+      expect(inc.partnerships).toEqual(computePartnerships(prefix, tr.scoreboard.inningsComplete));
+      expect(inc.overTotals).toEqual(computeOverTotals(prefix, 2, tr.scoreboard.inningsComplete));
+      expect(inc.scoringMix).toEqual(computeScoringMix(prefix));
+      // Out-of-order / duplicate ball must return null rather than double-counting.
+      expect(advanceInningsScorecard(inc, wb, tr.scoreboard, 2)).toBeNull();
+      fold = tr.state;
+    }
   });
 });

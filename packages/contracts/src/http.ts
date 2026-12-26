@@ -83,6 +83,86 @@ export function parseBefore(input: unknown): number | undefined {
   return input === undefined ? undefined : positiveDecimalSchema.parse(input);
 }
 
+export function parseInnings(input: unknown): 1 | 2 | undefined {
+  return input === undefined ? undefined : positiveDecimalSchema.pipe(InningsSchema).parse(input);
+}
+
+const nonNegativeInt = z.number().int().safe().nonnegative();
+const positiveInt = nonNegativeInt.positive();
+const rateNum = z.number().finite().nonnegative();
+const oversStr = z.string().regex(/^(0|[1-9]\d*)\.[0-5]$/);
+
+export const ExtrasBreakdownSchema = z.object({
+  none: nonNegativeInt,
+  wide: nonNegativeInt,
+  no_ball: nonNegativeInt,
+  bye: nonNegativeInt,
+  leg_bye: nonNegativeInt,
+  total: nonNegativeInt,
+}).strict();
+
+export const InningsFallSchema = z.object({
+  seq: positiveInt,
+  wicketNumber: positiveInt.max(10),
+  batter: z.string().min(1),
+  runs: nonNegativeInt,
+  overs: oversStr,
+}).strict();
+
+export const InningsPartnershipSchema = z.object({
+  number: positiveInt,
+  innings: InningsSchema,
+  batterA: z.string().min(1),
+  batterB: z.string().min(1),
+  runs: nonNegativeInt,
+  balls: nonNegativeInt,
+  batterARuns: nonNegativeInt,
+  batterBRuns: nonNegativeInt,
+  extras: nonNegativeInt,
+  isActive: z.boolean(),
+}).strict();
+
+export const InningsOverTotalSchema = z.object({
+  over: positiveInt,
+  innings: InningsSchema,
+  runs: nonNegativeInt,
+  wickets: nonNegativeInt.max(10),
+  legalBalls: nonNegativeInt.max(6),
+  complete: z.boolean(),
+  cumulativeRuns: nonNegativeInt,
+  cumulativeWickets: nonNegativeInt.max(10),
+  runRate: rateNum,
+}).strict();
+
+export const ScoringMixSchema = z.object({
+  dots: nonNegativeInt,
+  onesTwosThrees: nonNegativeInt,
+  fours: nonNegativeInt,
+  sixes: nonNegativeInt,
+  extras: nonNegativeInt,
+}).strict();
+
+export const ActiveCreaseSchema = z.object({
+  strikerName: z.string().min(1).nullable(),
+  nonStrikerName: z.string().min(1).nullable(),
+  bowlerName: z.string().min(1).nullable(),
+}).strict();
+
+export const InningsScorecardResponseSchema = z.object({
+  matchId: IdSchema,
+  matchCycle: positiveInt,
+  innings: InningsSchema,
+  throughSeq: CursorSchema,
+  available: z.boolean(),
+  scoreboard: ScoreboardSchema.nullable(),
+  extras: ExtrasBreakdownSchema,
+  falls: z.array(InningsFallSchema),
+  partnerships: z.array(InningsPartnershipSchema),
+  overTotals: z.array(InningsOverTotalSchema),
+  scoringMix: ScoringMixSchema,
+  activeCrease: ActiveCreaseSchema.nullable(),
+}).strict();
+
 export const BallsPageResponseSchema = z.object({
   balls: z.array(BallSchema),
   hasMore: z.boolean(),
@@ -154,3 +234,7 @@ export type BallsPageResponse = z.infer<typeof BallsPageResponseSchema>;
 export type AiStatusResponse = z.infer<typeof AiStatusResponseSchema>;
 export type PersonalRankResponse = z.infer<typeof PersonalRankResponseSchema>;
 export type PushStatusResponse = z.infer<typeof PushStatusResponseSchema>;
+export type ExtrasBreakdown = z.infer<typeof ExtrasBreakdownSchema>;
+export type ScoringMix = z.infer<typeof ScoringMixSchema>;
+export type ActiveCrease = z.infer<typeof ActiveCreaseSchema>;
+export type InningsScorecardResponse = z.infer<typeof InningsScorecardResponseSchema>;

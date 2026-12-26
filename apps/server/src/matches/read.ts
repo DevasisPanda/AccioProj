@@ -1,7 +1,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import type { Pool, PoolClient, QueryResultRow } from 'pg';
-import type { Ball, BallEvent, BallsPageResponse, Match, Scoreboard, Slot } from '@krikbuzz/contracts';
+import type {
+  Ball, BallEvent, BallsPageResponse, Innings, InningsScorecardResponse, Match, Scoreboard, Slot,
+} from '@krikbuzz/contracts';
+import {
+  computeExtras, computeFallOfWickets, computeOverTotals, computePartnerships, computeScoringMix, predictNextCrease,
+} from '@krikbuzz/cricket';
 import { HttpError } from '../errors.js';
 
 type Database = Pool | PoolClient;
@@ -294,4 +299,118 @@ export async function readBallsPage(
     hasMore,
     nextBefore: hasMore && balls.length > 0 ? balls[0]!.seq : null,
   };
+}
+
+function authoritativeCreaseFromState(
+  scoreState: unknown,
+  matchCycle: number,
+  innings: Innings,
+  lastSeq: number,
+): InningsScorecardResponse['activeCrease'] {
+  if (!scoreState || typeof scoreState !== 'object') return undefined as unknown as null;
+  const record = scoreState as Record<string, unknown>;
+  const sb = record.scoreboard as Record<string, unknown> | undefined;
+  if (
+    !sb
+    || sb.matchCycle !== matchCycle
+    || sb.innings !== innings
+    || sb.throughSeq !== lastSeq
+  ) {
+    return undefined as unknown as null;
+  }
+  const striker = typeof record.strikerName === 'string' && record.strikerName.length > 0 ? record.strikerName : null;
+  const nonStriker = typeof record.nonStrikerName === 'string' && record.nonStrikerName.length > 0 ? record.nonStrikerName : null;
+  const bowler = typeof record.bowlerName === 'string' && record.bowlerName.length > 0 ? record.bowlerName : null;
+  return { strikerName: striker, nonStrikerName: nonStriker, bowlerName: bowler };
+}
+
+/**
+ * Returns complete cycle- and innings-scoped derived statistics from a single repeatable-read
+ * snapshot, bounded to one innings (never scanning prior cycles or full demo history).
+ */
+export async function readInningsScorecard(
+  pool: Pool,
+  matchId: string,
+  requestedCycle?: number,
+  requestedInnings?: Innings,
+): Promise<InningsScorecardResponse> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    const match = await getMatch(client, matchId);
+    const matchCycle = requestedCycle ?? match.match_cycle;
+    const innings = requestedInnings ?? match.current_innings;
+    const isCurrent = matchCycle === match.match_cycle && innings === match.current_innings;
+    const matchHead = sequence(match.last_seq);
+
+    const { rows } = await client.query<BallRow>(
+      `SELECT * FROM balls
+       WHERE match_id=$1 AND match_cycle=$2 AND innings=$3
+       ORDER BY seq`,
+      [matchId, matchCycle, innings],
+    );
+
+    if (!rows.length) {
+      await client.query('COMMIT');
+      return {
+        matchId: match.id,
+        matchCycle,
+        innings,
+        throughSeq: isCurrent ? matchHead : 0,
+        available: false,
+        scoreboard: null,
+        extras: { none: 0, wide: 0, no_ball: 0, bye: 0, leg_bye: 0, total: 0 },
+        falls: [],
+        partnerships: [],
+        overTotals: [],
+        scoringMix: { dots: 0, onesTwosThrees: 0, fours: 0, sixes: 0, extras: 0 },
+        activeCrease: null,
+      };
+    }
+
+    const firstSeq = sequence(rows[0]!.seq);
+    const events = rows.map(toBallEvent);
+    assertContiguousPage(matchId, events, firstSeq);
+    const lastRow = rows[rows.length - 1]!;
+    const lastSeq = sequence(lastRow.seq);
+    if (isCurrent && lastSeq !== matchHead) {
+      throw new HistoryIntegrityError(matchId, matchHead, lastSeq);
+    }
+
+    const balls = events.map((event) => event.ball);
+    const scoreboard = lastRow.score_after;
+    const extrasRaw = computeExtras(balls);
+    const extras = {
+      ...extrasRaw,
+      total: extrasRaw.wide + extrasRaw.no_ball + extrasRaw.bye + extrasRaw.leg_bye,
+    };
+    let activeCrease: InningsScorecardResponse['activeCrease'] = null;
+    if (isCurrent && !scoreboard.inningsComplete && !scoreboard.cycleComplete) {
+      const fromState = authoritativeCreaseFromState(match.score_state, matchCycle, innings, lastSeq);
+      activeCrease = fromState !== (undefined as unknown as null)
+        ? fromState
+        : predictNextCrease(balls[balls.length - 1]!, scoreboard);
+    }
+
+    await client.query('COMMIT');
+    return {
+      matchId: match.id,
+      matchCycle,
+      innings,
+      throughSeq: lastSeq,
+      available: true,
+      scoreboard,
+      extras,
+      falls: computeFallOfWickets(balls),
+      partnerships: computePartnerships(balls, scoreboard.inningsComplete),
+      overTotals: computeOverTotals(balls, match.overs_limit, scoreboard.inningsComplete),
+      scoringMix: computeScoringMix(balls),
+      activeCrease,
+    };
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 }

@@ -1,12 +1,11 @@
 import {
   Activity, ArrowUp, BarChart3, ChevronDown, ChevronUp, Flag, History, Radio, RefreshCw, Trophy, WifiOff, Zap,
 } from "lucide-react";
-import type { Ball, Batter, Bowler, Innings, Match, Summary } from "@krikbuzz/contracts";
-import {
-  computeExtras, computeFallOfWickets, computeOverTotals, computePartnerships, formatOvers, getMatchResult,
-} from "@krikbuzz/cricket";
+import type { Ball, Innings, InningsScorecardResponse, Match, Summary } from "@krikbuzz/contracts";
+import { computeOverTotals, getMatchResult, predictNextCrease } from "@krikbuzz/cricket";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Connection, PanelState } from "../data/matchStore.js";
+import type { ScorecardsMap } from "../data/offlineStore.js";
 import { MatchCharts } from "./charts.js";
 
 export function initials(team: string): string {
@@ -69,80 +68,48 @@ function relativeAge(timestamp: number, now: number): string {
   return `${hours}h ago`;
 }
 
-function deriveTablesFromBalls(balls: readonly Ball[]): { batters: Batter[]; bowlers: Bowler[]; runs: number; wickets: number; legalBalls: number } {
-  const batterMap = new Map<string, Batter>();
-  const bowlerMap = new Map<string, Bowler>();
-  let runs = 0;
-  let wickets = 0;
-  let legalBalls = 0;
-
-  const ensureBatter = (name: string) => {
-    let entry = batterMap.get(name);
-    if (!entry) {
-      entry = { name, runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0, isOut: false };
-      batterMap.set(name, entry);
-    }
-    return entry;
-  };
-
-  for (const ball of [...balls].sort((a, b) => a.seq - b.seq)) {
-    runs += ball.totalRuns;
-    if (ball.isWicket) wickets += 1;
-    if (ball.isLegal) legalBalls += 1;
-    const striker = ensureBatter(ball.strikerName);
-    ensureBatter(ball.nonStrikerName);
-    striker.runs += ball.runsOffBat;
-    if (ball.extrasType !== "wide") striker.balls += 1;
-    if (ball.runsOffBat === 4) striker.fours += 1;
-    if (ball.runsOffBat === 6) striker.sixes += 1;
-    striker.strikeRate = striker.balls > 0 ? Number(((striker.runs * 100) / striker.balls).toFixed(1)) : 0;
-    if (ball.dismissedBatter) ensureBatter(ball.dismissedBatter).isOut = true;
-
-    let bowler = bowlerMap.get(ball.bowlerName);
-    if (!bowler) {
-      bowler = { name: ball.bowlerName, legalBalls: 0, overs: "0.0", runsConceded: 0, wickets: 0, economy: 0 };
-      bowlerMap.set(ball.bowlerName, bowler);
-    }
-    bowler.legalBalls += Number(ball.isLegal);
-    if (ball.extrasType !== "bye" && ball.extrasType !== "leg_bye") bowler.runsConceded += ball.totalRuns;
-    if (ball.isWicket && ball.wicketType !== "run_out") bowler.wickets += 1;
-    bowler.overs = formatOvers(bowler.legalBalls);
-    bowler.economy = bowler.legalBalls > 0 ? Number(((bowler.runsConceded * 6) / bowler.legalBalls).toFixed(2)) : 0;
-  }
-
-  return { batters: [...batterMap.values()], bowlers: [...bowlerMap.values()], runs, wickets, legalBalls };
+function isCurrentScorecardFresh(
+  card: InningsScorecardResponse | undefined,
+  match: Match,
+): card is InningsScorecardResponse {
+  if (!card || !card.available || !card.scoreboard) return false;
+  return (
+    card.matchId === match.id
+    && card.matchCycle === match.matchCycle
+    && card.innings === match.scoreboard.innings
+    && card.throughSeq === match.scoreboard.throughSeq
+  );
 }
 
-function getActiveCrease(score: Match["scoreboard"], currentInningsBalls: readonly Ball[]) {
-  if (score.inningsComplete || score.cycleComplete) return null;
-  const lastBall = currentInningsBalls.at(-1);
-  if (!lastBall) return null;
-  const notOut = score.batters.filter((b) => !b.isOut);
-  const physicalRuns = lastBall.extrasType === "wide"
-    ? lastBall.extrasRuns - 1
-    : lastBall.extrasType === "no_ball"
-      ? lastBall.runsOffBat
-      : lastBall.totalRuns;
-  const oddSwap = physicalRuns % 2 === 1;
-  let predictedStriker = oddSwap ? lastBall.nonStrikerName : lastBall.strikerName;
-  if (lastBall.isLegal && lastBall.ballInOver === 6) {
-    predictedStriker = predictedStriker === lastBall.strikerName ? lastBall.nonStrikerName : lastBall.strikerName;
-  }
-  const striker = notOut.find((b) => b.name === predictedStriker) ?? notOut[0] ?? null;
-  const nonStriker = notOut.find((b) => b.name !== striker?.name) ?? null;
-  const isOverEnd = lastBall.isLegal && lastBall.ballInOver === 6;
-  const currentBowler = isOverEnd ? null : score.bowlers.find((b) => b.name === lastBall.bowlerName) ?? null;
-  return { striker, nonStriker, currentBowler };
+function isInnings1ScorecardComplete(
+  card: InningsScorecardResponse | undefined,
+  match: Match,
+): card is InningsScorecardResponse {
+  if (!card || !card.available || !card.scoreboard) return false;
+  return (
+    card.matchId === match.id
+    && card.matchCycle === match.matchCycle
+    && card.innings === 1
+    && card.scoreboard.inningsComplete
+  );
 }
 
 export function ScoreHeader({
   match,
   balls = [],
+  scorecards = {},
+  scorecardStates = {},
+  onLoadScorecard,
+  onRetryScorecard,
   connection,
   updatedAt,
 }: {
   match: Match;
   balls?: Ball[];
+  scorecards?: ScorecardsMap;
+  scorecardStates?: Partial<Record<Innings, PanelState>>;
+  onLoadScorecard?: (innings: Innings) => void;
+  onRetryScorecard?: (innings: Innings) => void;
   connection: Connection;
   updatedAt: number | null;
 }) {
@@ -168,50 +135,97 @@ export function ScoreHeader({
   const isInningsBreak = result.status === "innings_complete" && score.innings === 1;
 
   const sourceBalls = balls.length ? balls : match.recentBalls;
-  const cycleBalls = useMemo(
-    () => sourceBalls.filter((b) => b.matchCycle === match.matchCycle),
-    [sourceBalls, match.matchCycle],
-  );
-  const currentInningsBalls = useMemo(
-    () => cycleBalls.filter((b) => b.innings === score.innings),
-    [cycleBalls, score.innings],
-  );
-  const firstInningsBalls = useMemo(
-    () => cycleBalls.filter((b) => b.innings === 1),
-    [cycleBalls],
-  );
   const lastSix = useMemo(
     () => match.recentBalls.filter((b) => b.matchCycle === match.matchCycle && b.innings === score.innings).slice(-6),
     [match.recentBalls, match.matchCycle, score.innings],
   );
+  const lastCurrentBall = useMemo(() => {
+    const candidate = sourceBalls
+      .filter((b) => b.matchCycle === match.matchCycle && b.innings === score.innings)
+      .at(-1);
+    return candidate && candidate.seq === score.throughSeq ? candidate : null;
+  }, [sourceBalls, match.matchCycle, score.innings, score.throughSeq]);
 
-  const activeCrease = useMemo(() => getActiveCrease(score, currentInningsBalls), [score, currentInningsBalls]);
-  const livePartnership = useMemo(() => {
-    const parts = computePartnerships(currentInningsBalls, score.inningsComplete);
-    return parts.at(-1) ?? null;
-  }, [currentInningsBalls, score.inningsComplete]);
-  const liveExtras = useMemo(() => computeExtras(currentInningsBalls), [currentInningsBalls]);
-  const liveExtrasTotal = liveExtras.wide + liveExtras.no_ball + liveExtras.bye + liveExtras.leg_bye;
+  const currentScorecard = isCurrentScorecardFresh(scorecards[score.innings], match)
+    ? scorecards[score.innings]
+    : null;
+  const innings1Scorecard = score.innings === 2 && isInnings1ScorecardComplete(scorecards[1], match)
+    ? scorecards[1]
+    : null;
+
+  const activeCrease = useMemo(() => {
+    if (score.inningsComplete || score.cycleComplete) return null;
+    const raw = currentScorecard
+      ? currentScorecard.activeCrease
+      : lastCurrentBall
+        ? predictNextCrease(lastCurrentBall, score)
+        : null;
+    if (!raw) return null;
+    const safeBatter = (name: string | null) => {
+      if (!name) return null;
+      const found = score.batters.find((b) => b.name === name);
+      if (found?.isOut) return null;
+      return found ?? { name, runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0, isOut: false };
+    };
+    const striker = safeBatter(raw.strikerName);
+    const nonStriker = safeBatter(raw.nonStrikerName);
+    const currentBowler = raw.bowlerName
+      ? score.bowlers.find((b) => b.name === raw.bowlerName) ?? {
+        name: raw.bowlerName, legalBalls: 0, overs: "0.0", runsConceded: 0, wickets: 0, economy: 0,
+      }
+      : null;
+    return { striker, nonStriker, currentBowler };
+  }, [score, currentScorecard, lastCurrentBall]);
+
+  const livePartnership = currentScorecard ? currentScorecard.partnerships.at(-1) ?? null : null;
+  const liveExtrasTotal = currentScorecard ? currentScorecard.extras.total : null;
 
   const viewInnings: Innings = selectedInnings === 1 && score.innings === 2 ? 1 : score.innings;
-  const viewBalls = useMemo(
-    () => cycleBalls.filter((b) => b.innings === viewInnings),
-    [cycleBalls, viewInnings],
-  );
-  const isPartialView = viewBalls.length > 0 && !(viewBalls[0]!.overNumber === 1 && viewBalls[0]!.ballInOver <= 1);
-  const derivedFirst = useMemo(() => deriveTablesFromBalls(firstInningsBalls), [firstInningsBalls]);
-  const viewTeam = viewInnings === score.innings ? score.battingTeam : score.bowlingTeam;
-  const viewBowlTeam = viewInnings === score.innings ? score.bowlingTeam : score.battingTeam;
-  const viewBatters = viewInnings === score.innings ? score.batters : derivedFirst.batters;
-  const viewBowlers = viewInnings === score.innings ? score.bowlers : derivedFirst.bowlers;
-  const viewExtras = useMemo(() => computeExtras(viewBalls), [viewBalls]);
-  const viewExtrasTotal = viewExtras.wide + viewExtras.no_ball + viewExtras.bye + viewExtras.leg_bye;
-  const viewFow = useMemo(() => computeFallOfWickets(viewBalls), [viewBalls]);
-  const viewPartnerships = useMemo(
-    () => computePartnerships(viewBalls, viewInnings < score.innings || score.inningsComplete),
-    [viewBalls, viewInnings, score.innings, score.inningsComplete],
-  );
+  const isViewingPrevInnings = viewInnings === 1 && score.innings === 2;
+  const viewScorecardRaw = scorecards[viewInnings];
+  const viewState = scorecardStates[viewInnings];
+  const viewScorecard = isViewingPrevInnings
+    ? innings1Scorecard
+    : isCurrentScorecardFresh(viewScorecardRaw, match)
+      ? viewScorecardRaw
+      : null;
+
+  useEffect(() => {
+    if (!expanded || !onLoadScorecard || viewScorecard || match.latestSeq === 0 || connection === "offline") return;
+    if (!viewState || viewState.status === "idle") {
+      onLoadScorecard(viewInnings);
+    }
+  }, [expanded, onLoadScorecard, viewScorecard, viewState, viewInnings, match.latestSeq, connection]);
+
+  const viewTeam = viewScorecard?.scoreboard?.battingTeam ?? (isViewingPrevInnings ? score.bowlingTeam : score.battingTeam);
+  const viewBowlTeam = viewScorecard?.scoreboard?.bowlingTeam ?? (isViewingPrevInnings ? score.battingTeam : score.bowlingTeam);
+  const viewBatters = viewScorecard?.scoreboard?.batters ?? [];
+  const viewBowlers = viewScorecard?.scoreboard?.bowlers ?? [];
+  const viewExtras = viewScorecard?.extras ?? null;
+  const viewFow = viewScorecard?.falls ?? [];
+  const viewPartnerships = viewScorecard?.partnerships ?? [];
   const maxPartnershipRuns = Math.max(1, ...viewPartnerships.map((p) => p.runs));
+
+  const awaitingFirstBall = !isViewingPrevInnings && score.throughSeq === 0;
+  const hasMismatchedCard = Boolean(
+    viewScorecardRaw
+    && viewScorecardRaw.matchCycle === match.matchCycle
+    && viewScorecardRaw.available
+    && !viewScorecard,
+  );
+  const viewStatusMessage = awaitingFirstBall
+    ? "First ball pending. Full scorecard details will appear once play starts."
+    : viewState?.status === "loading" || viewState?.status === "retrying"
+      ? "Loading full scorecard…"
+      : connection === "offline"
+        ? hasMismatchedCard && viewScorecardRaw
+          ? `Complete scorecard unavailable offline (cached through seq ${viewScorecardRaw.throughSeq}, match at seq ${score.throughSeq}). Reconnect to refresh.`
+          : "Complete scorecard unavailable offline. Reconnect to load full innings stats."
+        : hasMismatchedCard || viewState?.status === "stale"
+          ? "Complete scorecard is out of date."
+          : viewState?.status === "error"
+            ? "Complete scorecard unavailable."
+            : "Complete scorecard unavailable.";
 
   const cycleLabel = isTerminal
     ? "Match complete"
@@ -246,7 +260,9 @@ export function ScoreHeader({
               {score.innings === 2 && score.target !== null && (
                 <p className="prev-innings-line">
                   {score.bowlingTeam} <b>{score.target - 1}</b>
-                  {firstInningsBalls.length > 0 && !(firstInningsBalls[0]!.overNumber > 1) ? `/${derivedFirst.wickets} (${formatOvers(derivedFirst.legalBalls)} ov)` : " (1st inn)"}
+                  {innings1Scorecard?.scoreboard
+                    ? `/${innings1Scorecard.scoreboard.wickets} (${innings1Scorecard.scoreboard.overs} ov)`
+                    : " (1st inn)"}
                 </p>
               )}
             </div>
@@ -290,19 +306,19 @@ export function ScoreHeader({
           </div>
         ) : null}
 
-        {!isTerminal && !isInningsBreak && activeCrease && (activeCrease.striker || activeCrease.currentBowler) && (
+        {!isTerminal && !isInningsBreak && ((activeCrease && (activeCrease.striker || activeCrease.nonStriker || activeCrease.currentBowler)) || currentScorecard) && (
           <div className="crease-strip" aria-label="Current players at the crease">
-            {activeCrease.striker && (
+            {activeCrease?.striker && (
               <span className="crease-item crease-item--striker">
                 <b>{activeCrease.striker.name}*</b> {activeCrease.striker.runs}({activeCrease.striker.balls})
               </span>
             )}
-            {activeCrease.nonStriker && (
+            {activeCrease?.nonStriker && (
               <span className="crease-item">
                 {activeCrease.nonStriker.name} {activeCrease.nonStriker.runs}({activeCrease.nonStriker.balls})
               </span>
             )}
-            {activeCrease.currentBowler && (
+            {activeCrease?.currentBowler && (
               <span className="crease-item crease-item--bowler">
                 Bowl: <b>{activeCrease.currentBowler.name}</b> {activeCrease.currentBowler.wickets}-{activeCrease.currentBowler.runsConceded} ({activeCrease.currentBowler.overs})
               </span>
@@ -313,7 +329,7 @@ export function ScoreHeader({
               </span>
             )}
             <span className="crease-item">
-              Extras: <b>{liveExtrasTotal}</b>
+              Extras: <b>{liveExtrasTotal !== null ? liveExtrasTotal : "—"}</b>
             </span>
           </div>
         )}
@@ -383,122 +399,148 @@ export function ScoreHeader({
           )}
         </div>
 
-        {isPartialView && (
-          <p className="partial-note">
-            Derived from loaded deliveries (starting over {viewBalls[0]!.overNumber}). Load older deliveries for full innings stats.
-          </p>
+        {viewScorecard && viewState?.status === "stale" && (
+          <div className="panel-alert" role="status">
+            <span>Scorecard refresh failed. Showing the last verified complete innings snapshot.</span>
+            {onRetryScorecard && (
+              <button type="button" className="outline-button" onClick={() => onRetryScorecard(viewInnings)}>
+                <RefreshCw size={14} aria-hidden="true" /> Retry
+              </button>
+            )}
+          </div>
         )}
 
         {detailView === "tables" ? (
-          <>
-            <div className="score-tables-grid">
-              <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby="batting-table-caption">
-                <table>
-                  <caption id="batting-table-caption">Batting · {viewTeam}</caption>
-                  <thead>
-                    <tr>
-                      <th scope="col">Batter</th>
-                      <th scope="col">R</th>
-                      <th scope="col">B</th>
-                      <th scope="col">4s</th>
-                      <th scope="col">6s</th>
-                      <th scope="col">SR</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {viewBatters.map((batter) => (
-                      <tr key={batter.name}>
-                        <th scope="row">{batter.name}{batter.isOut ? "" : " *"}</th>
-                        <td>{batter.runs}</td>
-                        <td>{batter.balls}</td>
-                        <td>{batter.fours}</td>
-                        <td>{batter.sixes}</td>
-                        <td>{batter.strikeRate.toFixed(1)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby="bowling-table-caption">
-                <table>
-                  <caption id="bowling-table-caption">Bowling · {viewBowlTeam}</caption>
-                  <thead>
-                    <tr>
-                      <th scope="col">Bowler</th>
-                      <th scope="col">O</th>
-                      <th scope="col">R</th>
-                      <th scope="col">W</th>
-                      <th scope="col">Econ</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {viewBowlers.map((bowler) => (
-                      <tr key={bowler.name}>
-                        <th scope="row">{bowler.name}</th>
-                        <td>{bowler.overs}</td>
-                        <td>{bowler.runsConceded}</td>
-                        <td>{bowler.wickets}</td>
-                        <td>{bowler.economy.toFixed(2)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
-            <div className="score-extras-grid">
-              <div className="extras-card">
-                <h4>Extras</h4>
-                <p>
-                  <b>{viewExtrasTotal}</b>
-                  <span>Wd {viewExtras.wide} · Nb {viewExtras.no_ball} · B {viewExtras.bye} · Lb {viewExtras.leg_bye}</span>
-                </p>
-              </div>
-              <div className="extras-card">
-                <h4>Fall of wickets</h4>
-                {viewFow.length ? (
-                  <ol className="fow-list">
-                    {viewFow.map((fall) => (
-                      <li key={fall.seq}>
-                        <b>{fall.runs}-{fall.wicketNumber}</b> ({fall.batter}, {fall.overs})
-                      </li>
-                    ))}
-                  </ol>
-                ) : (
-                  <p className="muted">No wickets fallen in loaded deliveries.</p>
+          !viewScorecard || !viewExtras ? (
+            awaitingFirstBall ? (
+              <p className="empty-inline" role="status">{viewStatusMessage}</p>
+            ) : viewState?.status === "loading" || viewState?.status === "retrying" ? (
+              <p className="empty-inline" role="status">{viewStatusMessage}</p>
+            ) : (
+              <div className={viewState?.status === "error" ? "panel-error-box" : "panel-alert"} role="status">
+                <span>
+                  {viewStatusMessage}
+                  {viewState?.status === "error" && viewState.error ? ` ${viewState.error}` : ""}
+                </span>
+                {onRetryScorecard && connection !== "offline" && (
+                  <button type="button" className="outline-button" onClick={() => onRetryScorecard(viewInnings)}>
+                    <RefreshCw size={14} aria-hidden="true" /> Retry
+                  </button>
                 )}
               </div>
-            </div>
+            )
+          ) : (
+            <>
+              <div className="score-tables-grid">
+                <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby="batting-table-caption">
+                  <table>
+                    <caption id="batting-table-caption">Batting · {viewTeam}</caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Batter</th>
+                        <th scope="col">R</th>
+                        <th scope="col">B</th>
+                        <th scope="col">4s</th>
+                        <th scope="col">6s</th>
+                        <th scope="col">SR</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {viewBatters.map((batter) => (
+                        <tr key={batter.name}>
+                          <th scope="row">{batter.name}{batter.isOut ? "" : " *"}</th>
+                          <td>{batter.runs}</td>
+                          <td>{batter.balls}</td>
+                          <td>{batter.fours}</td>
+                          <td>{batter.sixes}</td>
+                          <td>{batter.strikeRate.toFixed(1)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
 
-            {viewPartnerships.length > 0 && (
-              <div className="partnerships-card">
-                <h4>Partnerships</h4>
-                <ul className="partnership-list">
-                  {viewPartnerships.map((p) => (
-                    <li key={`${p.innings}-${p.number}`}>
-                      <div className="partnership-names">
-                        <span>{p.batterA} ({p.batterARuns})</span>
-                        <strong>{p.runs} ({p.balls}) {p.isActive ? "*" : ""}</strong>
-                        <span>{p.batterB} ({p.batterBRuns})</span>
-                      </div>
-                      <div className="partnership-track" aria-hidden="true">
-                        <div style={{ width: `${Math.max(4, (p.runs / maxPartnershipRuns) * 100)}%` }} />
-                      </div>
-                      {p.extras > 0 && <small>{p.extras} extra{p.extras === 1 ? "" : "s"}</small>}
-                    </li>
-                  ))}
-                </ul>
+                <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby="bowling-table-caption">
+                  <table>
+                    <caption id="bowling-table-caption">Bowling · {viewBowlTeam}</caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Bowler</th>
+                        <th scope="col">O</th>
+                        <th scope="col">R</th>
+                        <th scope="col">W</th>
+                        <th scope="col">Econ</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {viewBowlers.map((bowler) => (
+                        <tr key={bowler.name}>
+                          <th scope="row">{bowler.name}</th>
+                          <td>{bowler.overs}</td>
+                          <td>{bowler.runsConceded}</td>
+                          <td>{bowler.wickets}</td>
+                          <td>{bowler.economy.toFixed(2)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-            )}
-          </>
+
+              <div className="score-extras-grid">
+                <div className="extras-card">
+                  <h4>Extras</h4>
+                  <p>
+                    <b>{viewExtras.total}</b>
+                    <span>Wd {viewExtras.wide} · Nb {viewExtras.no_ball} · B {viewExtras.bye} · Lb {viewExtras.leg_bye}</span>
+                  </p>
+                </div>
+                <div className="extras-card">
+                  <h4>Fall of wickets</h4>
+                  {viewFow.length ? (
+                    <ol className="fow-list">
+                      {viewFow.map((fall) => (
+                        <li key={fall.seq}>
+                          <b>{fall.runs}-{fall.wicketNumber}</b> ({fall.batter}, {fall.overs})
+                        </li>
+                      ))}
+                    </ol>
+                  ) : (
+                    <p className="muted">No wickets fallen yet.</p>
+                  )}
+                </div>
+              </div>
+
+              {viewPartnerships.length > 0 && (
+                <div className="partnerships-card">
+                  <h4>Partnerships</h4>
+                  <ul className="partnership-list">
+                    {viewPartnerships.map((p) => (
+                      <li key={`${p.innings}-${p.number}`}>
+                        <div className="partnership-names">
+                          <span>{p.batterA} ({p.batterARuns})</span>
+                          <strong>{p.runs} ({p.balls}) {p.isActive ? "*" : ""}</strong>
+                          <span>{p.batterB} ({p.batterBRuns})</span>
+                        </div>
+                        <div className="partnership-track" aria-hidden="true">
+                          <div style={{ width: `${Math.max(4, (p.runs / maxPartnershipRuns) * 100)}%` }} />
+                        </div>
+                        {p.extras > 0 && <small>{p.extras} extra{p.extras === 1 ? "" : "s"}</small>}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
+          )
         ) : (
           <MatchCharts
-            balls={sourceBalls}
             match={match}
             selectedInnings={viewInnings}
-            batters={viewBatters}
+            scorecard={viewScorecard}
+            innings1Scorecard={innings1Scorecard}
             label={`${viewTeam} · Innings ${viewInnings}`}
+            unavailableMessage={viewStatusMessage}
           />
         )}
       </div>

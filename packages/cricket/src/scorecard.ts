@@ -1,4 +1,6 @@
-import type { Ball, Batter, Bowler, ExtrasType, Innings, Scoreboard, Slot } from '@krikbuzz/contracts';
+import type {
+  ActiveCrease, Ball, Batter, Bowler, ExtrasType, Innings, InningsScorecardResponse, Scoreboard, ScoringMix, Slot,
+} from '@krikbuzz/contracts';
 
 export type Delivery = Omit<Ball, 'id' | 'commentary' | 'createdAt' | 'serverTimestamp'>;
 
@@ -477,10 +479,199 @@ function updateBowling(previous: Bowler[], ball: Delivery): Bowler[] {
   return bowlers;
 }
 
-function physicalRuns(ball: Delivery): number {
+export function physicalRuns(ball: Pick<Ball, 'extrasType' | 'extrasRuns' | 'runsOffBat' | 'totalRuns'>): number {
   if (ball.extrasType === 'wide') return ball.extrasRuns - 1;
   if (ball.extrasType === 'no_ball') return ball.runsOffBat;
   return ball.totalRuns;
+}
+
+export function computeScoringMix(
+  balls: readonly Pick<Ball, 'extrasType' | 'runsOffBat' | 'isWicket'>[],
+): ScoringMix {
+  let dots = 0;
+  let onesTwosThrees = 0;
+  let fours = 0;
+  let sixes = 0;
+  let extras = 0;
+  for (const ball of balls) {
+    if (ball.extrasType !== 'none') {
+      extras += 1;
+      if (ball.runsOffBat === 4) fours += 1;
+      else if (ball.runsOffBat === 6) sixes += 1;
+    } else if (ball.runsOffBat === 0 && !ball.isWicket) {
+      dots += 1;
+    } else if (ball.runsOffBat === 4) {
+      fours += 1;
+    } else if (ball.runsOffBat === 6) {
+      sixes += 1;
+    } else if (ball.runsOffBat > 0) {
+      onesTwosThrees += 1;
+    }
+  }
+  return { dots, onesTwosThrees, fours, sixes, extras };
+}
+
+/**
+ * Mirrors applyDelivery's exact end-of-ball crease transition (odd physical runs swap,
+ * dismissed batter replacement at that end, then end-of-over swap).
+ * Returns null strikerName if the replacement batter cannot be uniquely identified.
+ */
+export function predictNextCrease(
+  lastBall: Pick<
+    Ball,
+    'strikerName' | 'nonStrikerName' | 'bowlerName' | 'extrasType' | 'extrasRuns' | 'runsOffBat' | 'totalRuns' | 'isLegal' | 'ballInOver' | 'dismissedBatter'
+  >,
+  scoreboard: Scoreboard,
+): ActiveCrease | null {
+  if (scoreboard.inningsComplete || scoreboard.cycleComplete) return null;
+  let strikerName: string | null = lastBall.strikerName;
+  let nonStrikerName: string | null = lastBall.nonStrikerName;
+  if (physicalRuns(lastBall) % 2 === 1) {
+    [strikerName, nonStrikerName] = [nonStrikerName, strikerName];
+  }
+  if (lastBall.dismissedBatter) {
+    const candidates = scoreboard.batters.filter(
+      (b) => !b.isOut && b.name !== lastBall.strikerName && b.name !== lastBall.nonStrikerName,
+    );
+    const replacement = candidates.length === 1 ? candidates[0]!.name : null;
+    if (strikerName === lastBall.dismissedBatter) strikerName = replacement;
+    else if (nonStrikerName === lastBall.dismissedBatter) nonStrikerName = replacement;
+    else strikerName = null;
+  }
+  const overComplete = lastBall.isLegal && lastBall.ballInOver === 6;
+  if (overComplete) {
+    [strikerName, nonStrikerName] = [nonStrikerName, strikerName];
+  }
+  if (strikerName && scoreboard.batters.some((b) => b.name === strikerName && b.isOut)) {
+    strikerName = null;
+  }
+  if (nonStrikerName && scoreboard.batters.some((b) => b.name === nonStrikerName && b.isOut)) {
+    nonStrikerName = null;
+  }
+  return {
+    strikerName,
+    nonStrikerName,
+    bowlerName: overComplete ? null : lastBall.bowlerName,
+  };
+}
+
+/**
+ * Advances a complete cycle/innings scorecard snapshot by exactly one next ball (seq === throughSeq + 1).
+ * Returns null if the ball does not follow contiguously or belongs to a different scope.
+ */
+export function advanceInningsScorecard(
+  current: InningsScorecardResponse,
+  ball: Ball,
+  nextScoreboard: Scoreboard,
+  oversLimit: number,
+): InningsScorecardResponse | null {
+  if (
+    !current.available
+    || current.matchId !== ball.matchId
+    || current.matchCycle !== ball.matchCycle
+    || current.innings !== ball.innings
+    || ball.seq !== current.throughSeq + 1
+    || nextScoreboard.throughSeq !== ball.seq
+  ) {
+    return null;
+  }
+  const extras = { ...current.extras };
+  extras[ball.extrasType] += ball.extrasRuns;
+  extras.total += ball.extrasRuns;
+
+  const falls = ball.isWicket && ball.dismissedBatter
+    ? [
+      ...current.falls,
+      {
+        seq: ball.seq,
+        wicketNumber: current.falls.length + 1,
+        batter: ball.dismissedBatter,
+        runs: nextScoreboard.runs,
+        overs: nextScoreboard.overs,
+      },
+    ]
+    : current.falls;
+
+  const partnerships = current.partnerships.map((p) => ({ ...p }));
+  let activePart = partnerships.at(-1);
+  if (!activePart || !activePart.isActive) {
+    activePart = {
+      number: activePart ? activePart.number + 1 : 1,
+      innings: ball.innings,
+      batterA: ball.strikerName,
+      batterB: ball.nonStrikerName,
+      runs: 0,
+      balls: 0,
+      batterARuns: 0,
+      batterBRuns: 0,
+      extras: 0,
+      isActive: true,
+    };
+    partnerships.push(activePart);
+  }
+  activePart.runs += ball.totalRuns;
+  if (ball.extrasType !== 'wide') activePart.balls += 1;
+  if (ball.strikerName === activePart.batterA) activePart.batterARuns += ball.runsOffBat;
+  else if (ball.strikerName === activePart.batterB) activePart.batterBRuns += ball.runsOffBat;
+  activePart.extras += ball.extrasRuns;
+  if (ball.isWicket || nextScoreboard.inningsComplete) activePart.isActive = false;
+
+  const overTotals = current.overTotals.map((o) => ({ ...o }));
+  let activeOver = overTotals.at(-1);
+  if (!activeOver || activeOver.over !== ball.overNumber) {
+    const prevRuns = activeOver?.cumulativeRuns ?? 0;
+    const prevWickets = activeOver?.cumulativeWickets ?? 0;
+    activeOver = {
+      over: ball.overNumber,
+      innings: ball.innings,
+      runs: 0,
+      wickets: 0,
+      legalBalls: 0,
+      complete: false,
+      cumulativeRuns: prevRuns,
+      cumulativeWickets: prevWickets,
+      runRate: 0,
+    };
+    overTotals.push(activeOver);
+  }
+  activeOver.runs += ball.totalRuns;
+  if (ball.isWicket) activeOver.wickets += 1;
+  if (ball.isLegal) activeOver.legalBalls += 1;
+  activeOver.cumulativeRuns = nextScoreboard.runs;
+  activeOver.cumulativeWickets = nextScoreboard.wickets;
+  activeOver.runRate = ratio(nextScoreboard.runs * 6, nextScoreboard.legalBalls);
+  if (
+    activeOver.legalBalls === 6
+    || (ball.overNumber === oversLimit && ball.isLegal && ball.ballInOver === 6)
+    || nextScoreboard.wickets === 10
+    || nextScoreboard.inningsComplete
+  ) {
+    activeOver.complete = true;
+  }
+
+  const mixDelta = computeScoringMix([ball]);
+  const scoringMix: ScoringMix = {
+    dots: current.scoringMix.dots + mixDelta.dots,
+    onesTwosThrees: current.scoringMix.onesTwosThrees + mixDelta.onesTwosThrees,
+    fours: current.scoringMix.fours + mixDelta.fours,
+    sixes: current.scoringMix.sixes + mixDelta.sixes,
+    extras: current.scoringMix.extras + mixDelta.extras,
+  };
+
+  return {
+    matchId: current.matchId,
+    matchCycle: current.matchCycle,
+    innings: current.innings,
+    throughSeq: ball.seq,
+    available: true,
+    scoreboard: nextScoreboard,
+    extras,
+    falls,
+    partnerships,
+    overTotals,
+    scoringMix,
+    activeCrease: predictNextCrease(ball, nextScoreboard),
+  };
 }
 
 export function applyDelivery(previous: MatchState, ball: Delivery): DeliveryTransition {

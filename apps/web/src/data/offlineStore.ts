@@ -1,9 +1,33 @@
-import { MatchSchema, type Match } from "@krikbuzz/contracts";
+import {
+  InningsScorecardResponseSchema, MatchSchema,
+  type Innings, type InningsScorecardResponse, type Match,
+} from "@krikbuzz/contracts";
 
-type Saved = { version: 1; match: Match; savedAt: number };
+export type ScorecardsMap = Partial<Record<Innings, InningsScorecardResponse>>;
+type Saved = { version: 1; match: Match; scorecards?: ScorecardsMap; savedAt: number };
 
 const DEBOUNCE_MS = 400;
 const MAX_WAIT_MS = 2000;
+
+function sanitizeScorecards(raw: unknown, match: Match): ScorecardsMap {
+  if (!raw || typeof raw !== "object") return {};
+  const record = raw as Record<string, unknown>;
+  const result: ScorecardsMap = {};
+  for (const innings of [1, 2] as const) {
+    const entry = record[String(innings)];
+    if (entry === undefined) continue;
+    const parsed = InningsScorecardResponseSchema.safeParse(entry);
+    if (
+      parsed.success
+      && parsed.data.matchId === match.id
+      && parsed.data.matchCycle === match.matchCycle
+      && parsed.data.innings === innings
+    ) {
+      result[innings] = parsed.data;
+    }
+  }
+  return result;
+}
 
 function open(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -22,8 +46,12 @@ export async function readSaved(matchId: string): Promise<Saved | null> {
       get.onsuccess = () => {
         const stored = get.result as Saved | undefined;
         const match = MatchSchema.safeParse(stored?.match);
-        resolve(stored?.version === 1 && match.success && Number.isFinite(stored.savedAt)
-          ? { ...stored, match: match.data } : null);
+        if (stored?.version === 1 && match.success && Number.isFinite(stored.savedAt)) {
+          const scorecards = sanitizeScorecards(stored.scorecards, match.data);
+          resolve({ version: 1, match: match.data, scorecards, savedAt: stored.savedAt });
+        } else {
+          resolve(null);
+        }
         db.close();
       };
       get.onerror = () => { resolve(null); db.close(); };
@@ -76,9 +104,14 @@ function bindLifecycle(): void {
   document.addEventListener("visibilitychange", onVisibility);
 }
 
-export function savePublic(match: Match, freshness: number): void {
+export function savePublic(match: Match, freshness: number, scorecards?: ScorecardsMap): void {
   bindLifecycle();
-  const value: Saved = { version: 1, match, savedAt: freshness };
+  const value: Saved = {
+    version: 1,
+    match,
+    ...(scorecards ? { scorecards: sanitizeScorecards(scorecards, match) } : {}),
+    savedAt: freshness,
+  };
   pending.set(match.id, value);
   // Persist the very first snapshot immediately so cold offline reloads always have a baseline.
   if (!writtenOnce.has(match.id)) {

@@ -226,7 +226,16 @@ export function MatchCentre() {
         </div>
         {store.match ? (
           <>
-            <ScoreHeader match={store.match} balls={store.feed} connection={store.connection} updatedAt={store.updatedAt} />
+            <ScoreHeader
+              match={store.match}
+              balls={store.feed}
+              scorecards={store.scorecards}
+              scorecardStates={store.scorecardStates}
+              onLoadScorecard={store.loadScorecard}
+              onRetryScorecard={store.retryScorecard}
+              connection={store.connection}
+              updatedAt={store.updatedAt}
+            />
             {!writable && (
               <div className="connection-banner" role="status">
                 <StatusBadge connection={store.connection} />

@@ -1,33 +1,13 @@
-import type { Ball, Batter, Innings, Match } from "@krikbuzz/contracts";
-import { computeOverTotals, type OverTotal } from "@krikbuzz/cricket";
+import type { Batter, Innings, InningsScorecardResponse, Match, ScoringMix } from "@krikbuzz/contracts";
+import type { OverTotal } from "@krikbuzz/cricket";
 
-function computeScoringMix(balls: readonly Ball[]) {
-  let dots = 0;
-  let onesTwosThrees = 0;
-  let fours = 0;
-  let sixes = 0;
-  let extras = 0;
-  for (const ball of balls) {
-    if (ball.extrasType !== "none") {
-      extras += 1;
-      if (ball.runsOffBat === 4) fours += 1;
-      else if (ball.runsOffBat === 6) sixes += 1;
-    } else if (ball.runsOffBat === 0 && !ball.isWicket) {
-      dots += 1;
-    } else if (ball.runsOffBat === 4) {
-      fours += 1;
-    } else if (ball.runsOffBat === 6) {
-      sixes += 1;
-    } else if (ball.runsOffBat > 0) {
-      onesTwosThrees += 1;
-    }
-  }
+function toMixItems(scoringMix: ScoringMix) {
   return [
-    { label: "Dots", value: dots, className: "mix-dot" },
-    { label: "1s–3s", value: onesTwosThrees, className: "mix-single" },
-    { label: "4s", value: fours, className: "mix-four" },
-    { label: "6s", value: sixes, className: "mix-six" },
-    { label: "Extras", value: extras, className: "mix-extra" },
+    { label: "Dots", value: scoringMix.dots, className: "mix-dot" },
+    { label: "1s–3s", value: scoringMix.onesTwosThrees, className: "mix-single" },
+    { label: "4s", value: scoringMix.fours, className: "mix-four" },
+    { label: "6s", value: scoringMix.sixes, className: "mix-six" },
+    { label: "Extras", value: scoringMix.extras, className: "mix-extra" },
   ];
 }
 
@@ -139,6 +119,7 @@ function CumulativeRunsChart({
   teamB,
   oversLimit,
   target,
+  missingInnings1Note,
 }: {
   innings1Overs: OverTotal[];
   innings2Overs: OverTotal[];
@@ -146,6 +127,7 @@ function CumulativeRunsChart({
   teamB: string;
   oversLimit: number;
   target: number | null;
+  missingInnings1Note?: boolean;
 }) {
   const width = 440;
   const height = 210;
@@ -230,6 +212,7 @@ function CumulativeRunsChart({
         {innings1Overs.length > 0 && <span><i className="swatch swatch--one" />{teamA}</span>}
         {innings2Overs.length > 0 && <span><i className="swatch swatch--two" />{teamB}</span>}
         <span><i className="swatch swatch--wicket" />Wicket</span>
+        {missingInnings1Note && <span>Innings 1 progression is loading or unavailable.</span>}
       </figcaption>
     </figure>
   );
@@ -297,15 +280,15 @@ function RunRateChart({
 }
 
 function MixAndBattersCard({
-  balls,
+  scoringMix,
   batters,
   label,
 }: {
-  balls: readonly Ball[];
+  scoringMix: ScoringMix;
   batters: readonly Batter[];
   label: string;
 }) {
-  const mix = computeScoringMix(balls);
+  const mix = toMixItems(scoringMix);
   const totalEvents = Math.max(1, mix.reduce((sum, item) => sum + item.value, 0));
   const topBatters = [...batters].sort((a, b) => b.runs - a.runs || a.balls - b.balls).slice(0, 6);
   const maxBatterRuns = Math.max(1, ...topBatters.map((b) => b.runs));
@@ -353,30 +336,33 @@ function MixAndBattersCard({
 }
 
 export function MatchCharts({
-  balls,
   match,
   selectedInnings,
-  batters,
+  scorecard,
+  innings1Scorecard,
   label,
+  unavailableMessage,
 }: {
-  balls: readonly Ball[];
   match: Match;
   selectedInnings: Innings;
-  batters: readonly Batter[];
+  scorecard?: InningsScorecardResponse | null;
+  innings1Scorecard?: InningsScorecardResponse | null;
   label: string;
+  unavailableMessage?: string;
 }) {
-  const cycleBalls = balls.filter((b) => b.matchCycle === match.matchCycle);
-  const innings1Balls = cycleBalls.filter((b) => b.innings === 1);
-  const innings2Balls = cycleBalls.filter((b) => b.innings === 2);
-  const activeBalls = selectedInnings === 1 ? innings1Balls : innings2Balls;
-
-  if (!activeBalls.length) {
-    return <p className="empty-inline">No deliveries loaded yet for {label} charts.</p>;
+  if (!scorecard || !scorecard.available || !scorecard.scoreboard || !scorecard.overTotals.length) {
+    return (
+      <p className="empty-inline">
+        {unavailableMessage ?? `Complete scorecard unavailable for ${label} charts.`}
+      </p>
+    );
   }
 
-  const innings1Overs = computeOverTotals(innings1Balls, match.oversLimit, match.currentInnings === 2 || match.scoreboard.inningsComplete);
-  const innings2Overs = computeOverTotals(innings2Balls, match.oversLimit, match.currentInnings === 2 && match.scoreboard.inningsComplete);
-  const selectedOvers = selectedInnings === 1 ? innings1Overs : innings2Overs;
+  const innings1Overs = selectedInnings === 1
+    ? scorecard.overTotals
+    : (innings1Scorecard?.available && innings1Scorecard.scoreboard?.inningsComplete ? innings1Scorecard.overTotals : []);
+  const innings2Overs = selectedInnings === 2 ? scorecard.overTotals : [];
+  const selectedOvers = scorecard.overTotals;
   const targetRate = selectedInnings === 2 && match.scoreboard.target !== null
     ? Number((match.scoreboard.target / match.oversLimit).toFixed(2))
     : null;
@@ -391,9 +377,10 @@ export function MatchCharts({
         teamB={match.teamB}
         oversLimit={match.oversLimit}
         target={match.scoreboard.target}
+        missingInnings1Note={selectedInnings === 2 && innings1Overs.length === 0}
       />
       <RunRateChart overs={selectedOvers} label={label} targetRate={targetRate} />
-      <MixAndBattersCard balls={activeBalls} batters={batters} label={label} />
+      <MixAndBattersCard scoringMix={scorecard.scoringMix} batters={scorecard.scoreboard.batters} label={label} />
     </div>
   );
 }
