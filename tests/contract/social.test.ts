@@ -167,6 +167,43 @@ describe("HTTP-3 · predictions, moderation, answers and supporting routes", () 
     expect(Object.keys(jsonObject(refusal.body))).toEqual(["answer"]);
     expect(String(jsonObject(refusal.body).answer)).toMatch(/cannot|can.t|not available|not recorded|data|information/i);
     expect((await request(listener, `${match}/ask`, "POST", { question: "" })).status).toBe(400);
+
+    // R3 scope/role/ordinal checks and R7 Hindi/Devanagari parity over real HTTP.
+    const eleventh = await request(listener, `${match}/ask`, "POST", { question: "Who is the top scorer in the eleventh innings?" });
+    expect(eleventh.status).toBe(200);
+    expect(String(jsonObject(eleventh.body).answer)).toBe("I can’t answer that from the recorded match data.");
+
+    const conceded = await request(listener, `${match}/ask`, "POST", { question: "Who has conceded the most runs?" });
+    expect(conceded.status).toBe(200);
+    const concededAnswer = String(jsonObject(conceded.body).answer);
+    const bowlerRuns = new Map<string, number>();
+    for (const ball of rows) {
+      if (ball.extrasType === "bye" || ball.extrasType === "leg_bye") continue;
+      const key = `${ball.innings}:${ball.bowlerName}`;
+      bowlerRuns.set(key, (bowlerRuns.get(key) ?? 0) + Number(ball.totalRuns));
+    }
+    if (bowlerRuns.size) {
+      const maxConceded = Math.max(...bowlerRuns.values());
+      for (const [key, value] of bowlerRuns) {
+        if (value === maxConceded) expect(concededAnswer).toContain(key.split(":").slice(1).join(":"));
+      }
+      expect(concededAnswer).toMatch(new RegExp(`conceded the .*runs \\(${maxConceded}\\)|\\b${maxConceded} runs?\\b`, "i"));
+      expect(concededAnswer).toMatch(/conceded/i);
+    } else {
+      expect(concededAnswer).toMatch(/no bowler|can’t answer/i);
+    }
+
+    const hinglish = await request(listener, `${match}/ask`, "POST", { question: "Abhi score kya hai?" });
+    const hindiScore = await request(listener, `${match}/ask`, "POST", { question: "अभी स्कोर क्या है?" });
+    const hindiWickets = await request(listener, `${match}/ask`, "POST", { question: "कितने विकेट गिरे हैं?" });
+    expect(hinglish.status).toBe(200);
+    expect(hindiScore.status).toBe(200);
+    expect(hindiWickets.status).toBe(200);
+    expect(jsonObject(hindiScore.body).answer).toBe(jsonObject(hinglish.body).answer);
+    expect(jsonObject(hindiWickets.body).answer).toBe(jsonObject(hinglish.body).answer);
+    const hindiRefusal = await request(listener, `${match}/ask`, "POST", { question: "मौसम कैसा है?" });
+    expect(hindiRefusal.status).toBe(200);
+    expect(jsonObject(hindiRefusal.body).answer).toBe("I can’t answer that from the recorded match data.");
   });
 
   it("X03, X04 and X05 return public summary and authenticated push boundaries", async () => {

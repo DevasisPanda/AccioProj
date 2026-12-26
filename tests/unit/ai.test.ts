@@ -391,6 +391,240 @@ describe('Expanded grounded ask and Hindi/Hinglish', () => {
   });
 });
 
+describe('R3 AI-2 and AI-3 scoped over, bowling ranking, and invalid innings checks', () => {
+  const overOneSheet: MatchFacts = {
+    matchId: 'demo',
+    teamA: 'India',
+    teamB: 'Australia',
+    matchCycle: 1,
+    visibleInnings: 1,
+    oversLimit: 20,
+    throughSeq: 37,
+    leaderboard: [],
+    innings: [{
+      innings: 1,
+      scoreboard: {
+        matchCycle: 1,
+        innings: 1,
+        throughSeq: 37,
+        battingTeam: 'India',
+        bowlingTeam: 'Australia',
+        runs: 50,
+        wickets: 2,
+        legalBalls: 36,
+        overs: '6.0',
+        crr: 8.33,
+        target: null,
+        requiredRate: null,
+        inningsComplete: false,
+        cycleComplete: false,
+        batters: [
+          { name: 'Rohit Sharma', runs: 10, balls: 8, fours: 1, sixes: 0, strikeRate: 125, isOut: true },
+          { name: 'Shubman Gill', runs: 9, balls: 8, fours: 1, sixes: 0, strikeRate: 112.5, isOut: true },
+          { name: 'Virat Kohli', runs: 23, balls: 14, fours: 3, sixes: 1, strikeRate: 164.29, isOut: false },
+          { name: 'Suryakumar Yadav', runs: 6, balls: 6, fours: 1, sixes: 0, strikeRate: 100, isOut: false },
+        ],
+        bowlers: [
+          { name: 'Mitchell Starc', legalBalls: 12, overs: '2.0', runsConceded: 21, wickets: 1, economy: 10.5 },
+          { name: 'Pat Cummins', legalBalls: 12, overs: '2.0', runsConceded: 15, wickets: 1, economy: 7.5 },
+          { name: 'Josh Hazlewood', legalBalls: 12, overs: '2.0', runsConceded: 12, wickets: 0, economy: 6 },
+        ],
+      },
+      extras: { none: 0, wide: 1, no_ball: 0, bye: 1, leg_bye: 0 },
+      overTotals: [
+        { over: 1, runs: 13, complete: true, wickets: 1, legalBalls: 6 },
+        { over: 2, runs: 9, complete: true, wickets: 0, legalBalls: 6 },
+        { over: 6, runs: 7, complete: false, wickets: 0, legalBalls: 4 },
+      ],
+      falls: [{ seq: 3, batter: 'Rohit Sharma', runs: 5, wickets: 1 }],
+      recent: [
+        { seq: 35, overNumber: 6, striker: 'Virat Kohli', bowler: 'Mitchell Starc', totalRuns: 4, extrasType: 'none', isWicket: false },
+        { seq: 36, overNumber: 6, striker: 'Suryakumar Yadav', bowler: 'Mitchell Starc', totalRuns: 1, extrasType: 'none', isWicket: false },
+        { seq: 37, overNumber: 6, striker: 'Virat Kohli', bowler: 'Mitchell Starc', totalRuns: 2, extrasType: 'none', isWicket: false },
+      ],
+    }],
+  };
+
+  it('AI-2 refuses per-player runs in a specific over instead of returning the team over total', async () => {
+    // Both a player who did NOT bat in over 1 and a player who DID bat in over 1 must be refused
+    // because InningsFacts only stores team overTotals (no per-over player splits).
+    for (const q of [
+      'How many runs did Suryakumar Yadav score in over 1?',
+      'How many runs did Virat Kohli score in over 1?',
+      'How many runs did Rohit Sharma score in the first over?',
+      'How many runs did Mitchell Starc concede in over 1?',
+      'How many wickets did Pat Cummins take in over 1?',
+      'How many fours were hit in over 1?',
+      'How many sixes in over 1?',
+      'What happened to Suryakumar Yadav in the last over?',
+    ]) {
+      expect(await answerFromFacts(overOneSheet, q, degraded)).toBe(REFUSAL);
+    }
+
+    // Team-level over queries still work for the matching team and partial/future overs.
+    const teamOver = await answerFromFacts(overOneSheet, 'How many runs did India score in over 1 in the first innings?', degraded);
+    expect(teamOver).toBe('Over 1 (complete) in the first innings produced 13 runs and 1 wicket.');
+
+    const bowlingOver = await answerFromFacts(overOneSheet, 'How many runs did Australia concede in over 1 in the first innings?', degraded);
+    expect(bowlingOver).toBe('Over 1 (complete) in the first innings produced 13 runs and 1 wicket.');
+
+    const partialOver = await answerFromFacts(overOneSheet, 'How many runs in over 6 in the first innings?', degraded);
+    expect(partialOver).toBe('Over 6 (partial) in the first innings produced 7 runs and 0 wickets.');
+
+    const futureOver = await answerFromFacts(overOneSheet, 'How many runs in over 15 in the first innings?', degraded);
+    expect(futureOver).toBe('Over 15 has not been bowled yet in the first innings.');
+  });
+
+  it('AI-2 rejects incompatible team, role, and innings scopes across over and summary questions', async () => {
+    for (const q of [
+      'How many runs did Australia score in over 1 in the first innings?',
+      'How many runs did Australia score in the first over in the first innings?',
+      'How many runs did India concede in over 1 in the first innings?',
+      'How many wickets did India take in over 1 in the first innings?',
+      'How many wickets did Australia lose in over 1 in the first innings?',
+      'Who scored the most runs for Australia in the first innings?',
+      'Who conceded the most runs for India in the first innings?',
+      'Who conceded the least runs for India in the first innings?',
+      'Who took the most wickets for India in the first innings?',
+      'Most expensive over for India in the first innings',
+      'Highest scoring over for Australia in the first innings',
+      'How many runs did Australia score in the last over in the first innings?',
+      'How many runs did India concede in the last over in the first innings?',
+      'How many runs did Mitchell Starc score in the first innings?',
+      'How many runs did Virat Kohli concede?',
+      'How many runs did India score in over 1 in the second innings?',
+      'How many runs did Mitchell Starc concede in the second innings?',
+      'How many runs does India need to win?',
+    ]) {
+      const sheetForQ = q.includes('second innings') || q.includes('need to win') ? twoInningsSheet : overOneSheet;
+      expect(await answerFromFacts(sheetForQ, q, degraded)).toBe(REFUSAL);
+    }
+
+    expect(await answerFromFacts(twoInningsSheet, 'How many runs did Australia score in over 1 in the second innings?', degraded))
+      .toBe('Over 1 (complete) in the second innings produced 6 runs and 0 wickets.');
+    expect(await answerFromFacts(twoInningsSheet, 'Most expensive over for Australia in the first innings', degraded))
+      .toContain('Over 2');
+    expect(await answerFromFacts(twoInningsSheet, 'Highest scoring over for India in the first innings', degraded))
+      .toContain('Over 2');
+  });
+
+  it('AI-2 ranks bowlers by runs conceded with ties and supports named concede/conceded', async () => {
+    const most = await answerFromFacts(overOneSheet, 'Who has conceded the most runs?', degraded);
+    expect(most).toBe('Mitchell Starc (Australia) has conceded the most runs (21) in the first innings.');
+    expect(most).not.toContain('Virat Kohli');
+
+    const least = await answerFromFacts(overOneSheet, 'Who conceded the least runs?', degraded);
+    expect(least).toBe('Josh Hazlewood (Australia) has conceded the fewest runs (12) in the first innings.');
+
+    expect(await answerFromFacts(twoInningsSheet, 'Who has conceded the most runs?', degraded))
+      .toBe('Mitchell Starc (Australia) has conceded the most runs (32) in the first innings.');
+    expect(await answerFromFacts(twoInningsSheet, 'Who conceded the least runs?', degraded))
+      .toBe('Kuldeep Yadav (India) has conceded the fewest runs (14) in the second innings.');
+    expect(await answerFromFacts(twoInningsSheet, 'Who conceded the most runs for India in the second innings?', degraded))
+      .toBe('Jasprit Bumrah (India) has conceded the most runs (16) in the second innings.');
+
+    // Ties in both most and least runs conceded
+    const tiedSheet = structuredClone(overOneSheet);
+    tiedSheet.innings[0]!.scoreboard.bowlers[1]!.runsConceded = 21;
+    expect(await answerFromFacts(tiedSheet, 'Who has conceded the most runs?', degraded))
+      .toBe('Mitchell Starc (Australia), Pat Cummins (Australia) are tied for the most runs conceded with 21 runs in the first innings.');
+
+    const tiedLeast = structuredClone(overOneSheet);
+    tiedLeast.innings[0]!.scoreboard.bowlers[1]!.runsConceded = 12;
+    expect(await answerFromFacts(tiedLeast, 'Who conceded the fewest runs?', degraded))
+      .toBe('Pat Cummins (Australia), Josh Hazlewood (Australia) are tied for the fewest runs conceded with 12 runs in the first innings.');
+
+    // No bowler has bowled yet
+    const emptyBowlers = structuredClone(overOneSheet);
+    emptyBowlers.innings[0]!.scoreboard.bowlers = [];
+    expect(await answerFromFacts(emptyBowlers, 'Who has conceded the most runs?', degraded))
+      .toBe('No bowler has bowled yet in the requested scope.');
+
+    // Named bowler "concede" and "conceded"
+    expect(await answerFromFacts(overOneSheet, 'How many runs did Mitchell Starc concede?', degraded))
+      .toBe('Mitchell Starc has 21 runs conceded.');
+    expect(await answerFromFacts(overOneSheet, 'How many runs has Mitchell Starc conceded?', degraded))
+      .toBe('Mitchell Starc has 21 runs conceded.');
+    expect(await answerFromFacts(twoInningsSheet, 'How many runs did Mitchell Starc concede?', degraded))
+      .toBe('Mitchell Starc has 32 runs conceded.');
+  });
+
+  it('AI-3 rejects all invalid ordinal and numeric innings beyond tenth', async () => {
+    for (const q of [
+      'Who is the top scorer in the eleventh innings?',
+      'Score in the twelfth innings?',
+      'Who won in the thirteenth innings?',
+      'How many extras in the twentieth innings?',
+      'Top scorer in the twenty-first innings?',
+      'Top scorer in the thirty-second innings?',
+      'Score in the hundredth innings?',
+      'Top scorer in the 11th innings?',
+      'Top scorer in the 21st innings?',
+      'Top scorer in innings 11?',
+      'Score in innings eleven?',
+      'Score in the 1nd innings?',
+      'Score in the 2st innings?',
+      'Score in the 0th innings?',
+      'Score in the tenth innings?',
+    ]) {
+      expect(await answerFromFacts(twoInningsSheet, q, degraded)).toBe(REFUSAL);
+    }
+
+    // Valid first and second innings continue to work
+    expect(await answerFromFacts(twoInningsSheet, 'Who is the top scorer in the first innings?', degraded))
+      .toBe('Virat Kohli leads with 28 runs in the first innings.');
+    expect(await answerFromFacts(twoInningsSheet, 'Who is the top scorer in the second innings?', degraded))
+      .toBe('Mitchell Marsh leads with 24 runs in the second innings.');
+  });
+});
+
+describe('R7 AI-2 and AI-3 Devanagari Hindi normalization and refusals', () => {
+  it('AI-2 maps supported Devanagari Hindi questions into the same grounded planner as English and Hinglish', async () => {
+    expect(await answerFromFacts(twoInningsSheet, 'अभी स्कोर क्या है?', degraded)).toContain('44/2 after 6.0 overs');
+    expect(await answerFromFacts(twoInningsSheet, 'स्कोर क्या है?', degraded)).toContain('44/2 after 6.0 overs');
+    expect(await answerFromFacts(twoInningsSheet, 'कितने विकेट गिरे हैं?', degraded)).toContain('44/2 after 6.0 overs');
+    expect(await answerFromFacts(twoInningsSheet, 'कितने रन बने हैं?', degraded)).toContain('44/2 after 6.0 overs');
+    expect(await answerFromFacts(twoInningsSheet, 'जीत के लिए कितने रन चाहिए?', degraded)).toContain('17 runs');
+    expect(await answerFromFacts(twoInningsSheet, 'जीतने के लिए कितने रन चाहिए?', degraded)).toContain('17 runs');
+    expect(await answerFromFacts(twoInningsSheet, 'टारगेट क्या है?', degraded)).toContain('61');
+    expect(await answerFromFacts(twoInningsSheet, 'पहली इनिंग्स का स्कोर?', degraded)).toContain('60/3 after 6.4 overs');
+    expect(await answerFromFacts(twoInningsSheet, 'दूसरी इनिंग्स का स्कोर?', degraded)).toContain('44/2 after 6.0 overs');
+
+    const wonChase = structuredClone(twoInningsSheet);
+    wonChase.innings[1]!.scoreboard = {
+      ...wonChase.innings[1]!.scoreboard,
+      runs: 61, wickets: 0, legalBalls: 30, overs: '5.0', target: 61, requiredRate: 0,
+      inningsComplete: true, cycleComplete: true,
+    };
+    expect(await answerFromFacts(wonChase, 'कौन जीता?', degraded)).toBe('Australia won by 10 wickets.');
+  });
+
+  it('AI-3 refuses unsupported questions in Hindi, Hinglish, and English', async () => {
+    for (const q of [
+      // Hindi (Devanagari)
+      'तीसरी इनिंग्स का स्कोर?',
+      'ग्यारहवीं इनिंग्स का स्कोर?',
+      'मौसम कैसा है?',
+      'कल कौन जीतेगा?',
+      'विराट कोहली का करियर रिकॉर्ड क्या है?',
+      'इंग्लैंड का स्कोर क्या है?',
+      'अभी स्कोर क्या है और मौसम कैसा है?',
+      '११वीं इनिंग्स का स्कोर?',
+      // Hinglish
+      'mausam kaisa hai?',
+      'kal kaun jeetega?',
+      'pichla match kaun jeeta?',
+      'agle over mein kya hoga?',
+      // English
+      'What is the weather?',
+      'Who will win tomorrow?',
+      'Who is the top scorer in the eleventh innings?',
+    ]) {
+      expect(await answerFromFacts(twoInningsSheet, q, degraded)).toBe(REFUSAL);
+    }
+  });
+});
+
 describe('AI-1 and AI-5 validated commentary and summary', () => {
   const delivery = {
     strikerName: 'A', nonStrikerName: 'B', bowlerName: 'Z',

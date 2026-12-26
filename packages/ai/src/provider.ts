@@ -3,8 +3,8 @@ import type { AiStatusResponse } from '@krikbuzz/contracts';
 import {
   acquireCircuitSlot,
   consumeBudget,
+  getBudgetCapacityState,
   getCircuitState,
-  hasBudgetCapacity,
   isCircuitOpen,
   recordCircuitFailure,
   recordCircuitSuccess,
@@ -14,6 +14,8 @@ import {
   recordRetry,
   recordThrottled,
   recordTimeout,
+  refreshBudgetCapacity,
+  releaseCircuitProbeSlot,
   type AiOperation,
   type AiPriority,
 } from './budget.js';
@@ -38,14 +40,47 @@ const endpoints = {
   openai: 'https://api.openai.com/v1/chat/completions',
 } as const;
 
-const concurrency: Record<AiPriority, number> = { interactive: 0, background: 0 };
+const interactiveInFlight = { ask: 0, moderate: 0 };
+let backgroundInFlight = 0;
 const limits: Record<AiPriority, number> = { interactive: 8, background: 4 };
+const ASK_CONCURRENCY_LIMIT = Math.max(1, limits.interactive - 2);
+const DEADLINE_BUFFER_MS = 150;
 const deadlines: Record<AiOperation, number> = {
   moderate: 2000,
   ask: 3000,
   commentary: 2500,
   summary: 5000,
 };
+
+function acquireConcurrencySlot(operation: AiOperation): boolean {
+  if (operation === 'ask' || operation === 'moderate') {
+    const totalInteractive = interactiveInFlight.ask + interactiveInFlight.moderate;
+    // Reserve 2 of 8 interactive slots for moderation; moderation may burst into unused Ask slots.
+    if (operation === 'ask') {
+      if (interactiveInFlight.ask >= ASK_CONCURRENCY_LIMIT || totalInteractive >= limits.interactive) {
+        return false;
+      }
+      interactiveInFlight.ask += 1;
+      return true;
+    }
+    if (totalInteractive >= limits.interactive) return false;
+    interactiveInFlight.moderate += 1;
+    return true;
+  }
+  if (backgroundInFlight >= limits.background) return false;
+  backgroundInFlight += 1;
+  return true;
+}
+
+function releaseConcurrencySlot(operation: AiOperation): void {
+  if (operation === 'ask') {
+    interactiveInFlight.ask = Math.max(0, interactiveInFlight.ask - 1);
+  } else if (operation === 'moderate') {
+    interactiveInFlight.moderate = Math.max(0, interactiveInFlight.moderate - 1);
+  } else {
+    backgroundInFlight = Math.max(0, backgroundInFlight - 1);
+  }
+}
 
 const completionSchema = z.object({
   choices: z.array(z.object({ message: z.object({ content: z.string() }) })).min(1),
@@ -60,9 +95,25 @@ class ProviderFailure extends Error {
     message: string,
     public readonly retryable: boolean,
     public readonly timedOut = false,
+    public readonly status?: number,
+    public readonly retryAfterMs?: number,
   ) {
     super(message);
   }
+}
+
+function parseRetryAfterMs(headerValue: string | null, nowMs: number): number | undefined {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return undefined;
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+    return Math.ceil(seconds * 1000);
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isNaN(parsedDate)) return undefined;
+  return Math.max(0, parsedDate - nowMs);
 }
 
 function budgetLimits(config: AiConfig): { dailyBudget: number; minuteBudget: number } {
@@ -91,13 +142,25 @@ export function getAiStatus(config: AiConfig): AiStatusResponse {
   if (isCircuitOpen(now)) {
     return { mode: 'real', status: 'unavailable', label: 'AI temporarily unavailable', circuitOpen: true };
   }
-  if (!hasBudgetCapacity('interactive', budgetLimits(config), now)) {
+  const capacity = getBudgetCapacityState('interactive', budgetLimits(config), now);
+  if (capacity.available === false) {
     return { mode: 'real', status: 'limited', label: 'AI budget limit reached', circuitOpen: false };
+  }
+  if (capacity.available === null) {
+    return { mode: 'real', status: 'limited', label: 'AI budget status unknown', circuitOpen: false };
   }
   if (getCircuitState(now) === 'half_open') {
     return { mode: 'real', status: 'limited', label: 'AI recovering', circuitOpen: false };
   }
   return { mode: 'real', status: 'available', label: 'Live AI', circuitOpen: false };
+}
+
+/** Refreshes shared budget capacity read-only (zero LLM requests) and returns the updated status. */
+export async function refreshAiBudgetStatus(config: AiConfig, nowMs = Date.now()): Promise<AiStatusResponse> {
+  if (isConfigured(config)) {
+    await refreshBudgetCapacity('interactive', budgetLimits(config), nowMs);
+  }
+  return getAiStatus(config);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -148,8 +211,18 @@ async function fetchProviderOnce(
       }
 
       if (!response.ok) {
+        void response.body?.cancel().catch(() => {});
         const retryable = response.status === 429 || response.status >= 500;
-        throw new ProviderFailure(`Provider status ${response.status}`, retryable, false);
+        const retryAfterMs = retryable
+          ? parseRetryAfterMs(response.headers.get('retry-after'), Date.now())
+          : undefined;
+        throw new ProviderFailure(
+          `Provider status ${response.status}`,
+          retryable,
+          false,
+          response.status,
+          retryAfterMs,
+        );
       }
 
       let rawBody: unknown;
@@ -206,41 +279,59 @@ export async function providerJson(
   const model = config.llmModel!;
   const priority: AiPriority = operation === 'moderate' || operation === 'ask' ? 'interactive' : 'background';
 
-  // Keep concurrency headroom for moderation inside the interactive pool.
-  const groupLimit = operation === 'ask' ? Math.max(1, limits.interactive - 2) : limits[priority];
-  if (concurrency[priority] >= groupLimit) {
+  // Reserve a process-local concurrency slot synchronously before any await.
+  if (!acquireConcurrencySlot(operation)) {
     recordThrottled(operation);
     console.warn('llm_unavailable', { operation, reason: 'concurrency' });
     return null;
   }
 
+  let probeReserved = false;
+  let requestStarted = false;
+  let lastFailure: ProviderFailure | null = null;
   const start = Date.now();
-  const reservation = await consumeBudget(operation, priority, budgetLimits(config), start);
-  if (!reservation.allowed) {
-    recordThrottled(operation);
-    console.warn('llm_unavailable', { operation, reason: reservation.reason ?? 'budget' });
-    return null;
-  }
-
-  const circuitSlot = acquireCircuitSlot(start);
-  if (!circuitSlot.allowed) {
-    recordThrottled(operation);
-    console.warn('llm_unavailable', { operation, reason: 'circuit_open' });
-    return null;
-  }
-
-  concurrency[priority] += 1;
-  recordRequest(operation);
   const deadlineAt = start + deadlines[operation];
+  const configuredLimits = budgetLimits(config);
 
   try {
-    let lastFailure: ProviderFailure | null = null;
+    // Check circuit before charging budget so refused/open-circuit calls spend 0 quota units.
+    const circuitSlot = acquireCircuitSlot(start);
+    if (!circuitSlot.allowed) {
+      recordThrottled(operation);
+      console.warn('llm_unavailable', { operation, reason: 'circuit_open' });
+      return null;
+    }
+    probeReserved = circuitSlot.isProbe;
+
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
+      const preBudgetMs = deadlineAt - Date.now();
+      if (preBudgetMs <= 0) {
+        lastFailure = new ProviderFailure('Provider deadline exceeded', false, true);
+        break;
+      }
+
+      // Charge every outbound attempt, including retries.
+      const reservation = await consumeBudget(operation, priority, configuredLimits, Date.now());
+      if (!reservation.allowed) {
+        recordThrottled(operation);
+        console.warn('llm_unavailable', { operation, reason: reservation.reason ?? 'budget' });
+        if (!requestStarted) return null;
+        break;
+      }
+
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0) {
         lastFailure = new ProviderFailure('Provider deadline exceeded', false, true);
         break;
       }
+
+      if (!requestStarted) {
+        requestStarted = true;
+        recordRequest(operation);
+      } else {
+        recordRetry(operation);
+      }
+
       try {
         const { result, tokensIn, tokensOut } = await fetchProviderOnce(
           provider,
@@ -253,6 +344,7 @@ export async function providerJson(
         const elapsedMs = Date.now() - start;
         recordCompletion(operation, elapsedMs, tokensIn, tokensOut);
         recordCircuitSuccess();
+        probeReserved = false;
         console.info('llm_json_received', { operation, elapsedMs });
         return result;
       } catch (err) {
@@ -261,26 +353,40 @@ export async function providerJson(
           : new ProviderFailure('Provider error', false, false);
         const remainingAfter = deadlineAt - Date.now();
         const backoffMs = Math.min(400, 100 * (2 ** attempt) + Math.floor(Math.random() * 50));
-        if (attempt < MAX_RETRIES && lastFailure.retryable && remainingAfter > backoffMs + 150) {
-          recordRetry(operation);
-          await sleep(backoffMs);
+        const delayMs = lastFailure.retryAfterMs !== undefined
+          ? Math.max(backoffMs, lastFailure.retryAfterMs)
+          : backoffMs;
+        if (attempt < MAX_RETRIES && lastFailure.retryable && remainingAfter > delayMs + DEADLINE_BUFFER_MS) {
+          await sleep(delayMs);
           continue;
         }
         break;
       }
     }
 
+    if (!requestStarted) {
+      if (lastFailure?.timedOut) {
+        const elapsedMs = Date.now() - start;
+        recordTimeout(operation, elapsedMs);
+        console.warn('llm_unavailable', { operation, elapsedMs, reason: 'timeout' });
+      }
+      return null;
+    }
+
     const elapsedMs = Date.now() - start;
     if (lastFailure?.timedOut) recordTimeout(operation, elapsedMs);
     else recordError(operation, elapsedMs);
-    recordCircuitFailure(Date.now(), circuitSlot.isProbe);
+    recordCircuitFailure(Date.now(), probeReserved);
+    probeReserved = false;
     console.warn('llm_unavailable', {
       operation,
       elapsedMs,
       reason: lastFailure?.timedOut ? 'timeout' : 'provider_error',
+      ...(lastFailure?.status !== undefined ? { status: lastFailure.status } : {}),
     });
     return null;
   } finally {
-    concurrency[priority] -= 1;
+    if (probeReserved) releaseCircuitProbeSlot();
+    releaseConcurrencySlot(operation);
   }
 }

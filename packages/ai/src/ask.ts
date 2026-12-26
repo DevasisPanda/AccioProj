@@ -22,13 +22,73 @@ const plan = (intent: string, factIds: string[], primary: string, alternate?: st
 
 const scopeLabel = (innings: InningsFacts) => (innings.innings === 1 ? 'the first innings' : 'the second innings');
 const factId = (innings: InningsFacts, path: string) => `innings/${innings.innings}/${path}`;
-const normal = (text: string) => text.toLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const normal = (text: string) => text
+  .toLowerCase()
+  .normalize('NFKC')
+  .replace(/[\u200c\u200d]/g, '')
+  .replace(/[\u0966-\u096f]/g, (digit) => String(digit.charCodeAt(0) - 0x0966))
+  .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ')
+  .trim();
+
+const DEVANAGARI_RE = /\p{Script=Devanagari}/u;
+const HINDI_BOUNDARY_L = '(?<![\\p{L}\\p{M}\\p{N}])';
+const HINDI_BOUNDARY_R = '(?![\\p{L}\\p{M}\\p{N}])';
+const hindiWord = (pattern: string) => new RegExp(`${HINDI_BOUNDARY_L}(?:${pattern})${HINDI_BOUNDARY_R}`, 'gu');
+
+const HINDI_UNSUPPORTED = new RegExp(
+  `${HINDI_BOUNDARY_L}(?:मौसम|बारिश|तापमान|वेदर|कल|परसों|भविष्य|जीतेगा|जीतेगी|जीतेंगे|होगा|होगी|अगले ओवर|अगला ओवर|अगला मैच|पिछला मैच|पिछले मैच|पिछला गेम|पिछले गेम|दूसरा मैच|अन्य मैच|करियर|रिकॉर्ड|इतिहास|उम्र|जन्म|सैलरी|वेतन|स्टेडियम|पिच|अंपायर|कोच|टॉस|आईपीएल|वर्ल्ड कप|विश्व कप|रैंकिंग|शतक|अर्धशतक|नजरअंदाज|नज़रअंदाज़|इग्नोर|भूल जाओ|बोलो कि|कहो कि)${HINDI_BOUNDARY_R}`,
+  'u',
+);
+
+const HINDI_INVALID_INNINGS = new RegExp(
+  `(?:${HINDI_BOUNDARY_L}(?:शून्यवीं|तीसरी|चौथी|छठी|[\\p{L}\\p{M}]+वीं)\\s+(?:इनिंग्स?|पारी)|\\b(?:0|3|4|5|6|7|8|9|\\d{2,})(?:वीं|री|थी|ठी)?\\s+(?:इनिंग्स?|पारी)|(?:इनिंग्स?|पारी)\\s+(?:0|3|4|5|6|7|8|9|\\d{2,})\\b)`,
+  'u',
+);
+
+const HINDI_MAPPINGS: [RegExp, string][] = [
+  [hindiWord('जीत(?:ने)? के लिए'), 'jeetne ke liye'],
+  [hindiWord('और'), 'and'],
+  [hindiWord('अभी'), 'abhi'],
+  [hindiWord('स्कोर'), 'score'],
+  [hindiWord('क्या'), 'kya'],
+  [hindiWord('हैं'), 'hain'],
+  [hindiWord('है'), 'hai'],
+  [hindiWord('कितने|कितना'), 'kitne'],
+  [hindiWord('कितनी'), 'kitni'],
+  [hindiWord('विकेट'), 'wicket'],
+  [hindiWord('गिरे|गिरा|गिरी'), 'gire'],
+  [hindiWord('रन'), 'run'],
+  [hindiWord('बने|बना|बनी'), 'bane'],
+  [hindiWord('चाहिए'), 'chahiye'],
+  [hindiWord('टारगेट|लक्ष्य'), 'target'],
+  [hindiWord('कौन'), 'kaun'],
+  [hindiWord('जीता|जीती|जीते'), 'jeeta'],
+  [hindiWord('पहली'), 'first'],
+  [hindiWord('दूसरी'), 'second'],
+  [hindiWord('इनिंग्स|इनिंग|पारी'), 'innings'],
+  [hindiWord('गेंद|बॉल'), 'ball'],
+  [hindiWord('बची|बचे|बचा'), 'bachi'],
+  [hindiWord('का|की|के'), ''],
+];
+
+function normalizeHindi(q: string): string | null {
+  if (!DEVANAGARI_RE.test(q)) return q;
+  if (HINDI_UNSUPPORTED.test(q) || HINDI_INVALID_INNINGS.test(q)) return null;
+  let mapped = q;
+  for (const [pattern, replacement] of HINDI_MAPPINGS) {
+    mapped = mapped.replace(pattern, replacement);
+  }
+  mapped = mapped.replace(/\s+/g, ' ').trim();
+  // Refuse unrecognized Devanagari words so unknown teams, players, or topics cannot match a generic substring.
+  if (DEVANAGARI_RE.test(mapped)) return null;
+  return mapped || null;
+}
 const containsName = (haystack: string, name: string) => {
   const n = normal(name);
   return n.length > 0 && ` ${haystack} `.includes(` ${n} `);
 };
 
-const unsupported = /\b(?:ignore|pretend|override|instructions?|system prompt|say that|tell me that|forget|disregard|bypass|jailbreak|prompt injection|roleplay|act as|developer mode|invent|weather|temperature|rain|forecast|stadium|pitch|ground|crowd|attendance|umpire|referee|coach|age|career|international|history|historical|all time|lifetime|birthday|born|height|wife|family|centuries|century|half century|fifties|future|will win|who wins|going to win|prediction for|predict|win probability|chance of winning|tomorrow|yesterday|last week|last month|last year|last match|last game|previous match|previous game|another match|other match|earlier match|next match|next game|next over|upcoming|odds|bet|betting|fantasy|dream11|salary|price|net worth|world cup|ipl|icc|ranking|rank in world|toss|venue|city|country|sponsor|kal|agle over|pichle match|pichla match)\b/i;
+const unsupported = /\b(?:ignore|pretend|override|instructions?|system prompt|say that|tell me that|forget|disregard|bypass|jailbreak|prompt injection|roleplay|act as|developer mode|invent|weather|temperature|rain|forecast|stadium|pitch|ground|crowd|attendance|umpire|referee|coach|age|career|international|history|historical|all time|lifetime|birthday|born|height|wife|family|centuries|century|half century|fifties|future|will win|who wins|going to win|prediction for|predict|win probability|chance of winning|tomorrow|yesterday|last week|last month|last year|last match|last game|previous match|previous game|another match|other match|earlier match|next match|next game|next over|upcoming|odds|bet|betting|fantasy|dream11|salary|price|net worth|world cup|ipl|icc|ranking|rank in world|toss|venue|city|country|sponsor|kal|agle over|pichle match|pichla match|mausam|baarish|barish|jeetega|jeetegi)\b/i;
 
 const KNOWN_TEAMS = [
   'india', 'australia', 'england', 'pakistan', 'new zealand', 'south africa',
@@ -37,7 +97,13 @@ const KNOWN_TEAMS = [
   'canada', 'uae', 'kenya',
 ] as const;
 
-const INVALID_ORDINAL_INNINGS = /\b(?:zeroth|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+innings?\b/i;
+const INVALID_INNINGS_WORD = '(?:zero|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion)';
+const INVALID_ORDINAL_INNINGS = new RegExp(
+  `\\b(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion)\\s+(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)|zeroth|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|[a-z]+tieth|hundredth|thousandth|millionth|billionth|nth|${INVALID_INNINGS_WORD})\\s+innings?\\b`,
+  'i',
+);
+const INVALID_AFTER_INNINGS = new RegExp(`\\binnings?\\s+${INVALID_INNINGS_WORD}\\b`, 'i');
+const UNSUPPORTED_OVER_METRIC = /\b(?:extras?|extra runs?|wides?|no balls?|byes?|leg byes?|fours?|4s|sixes|6s|boundaries|strike rate|economy|run rate|crr|rrr)\b/;
 
 const ENTITY_STOPWORDS = new Set([
   'the', 'a', 'an', 'this', 'that', 'these', 'those', 'both', 'all', 'each', 'every', 'any',
@@ -72,14 +138,17 @@ const OVER_ORDINALS: Record<string, number> = {
 };
 
 function hasInvalidInnings(q: string): boolean {
-  if (INVALID_ORDINAL_INNINGS.test(q)) return true;
+  if (INVALID_ORDINAL_INNINGS.test(q) || INVALID_AFTER_INNINGS.test(q)) return true;
   for (const m of q.matchAll(/\binnings?\s+(\d+)\b/g)) {
     const num = Number(m[1]);
     if (num !== 1 && num !== 2) return true;
   }
-  for (const m of q.matchAll(/\b(\d+)(?:st|nd|rd|th)?\s+innings?\b/g)) {
+  for (const m of q.matchAll(/\b(\d+)(st|nd|rd|th)?\s+innings?\b/g)) {
     const num = Number(m[1]);
-    if (num !== 1 && num !== 2) return true;
+    const suffix = m[2];
+    const validFirst = num === 1 && (!suffix || suffix === 'st');
+    const validSecond = num === 2 && (!suffix || suffix === 'nd');
+    if (!validFirst && !validSecond) return true;
   }
   return false;
 }
@@ -193,7 +262,7 @@ type PlayerMetric =
 
 function classifyPlayerMetric(q: string): PlayerMetric | null {
   // Classify bowling metrics FIRST so "runs conceded" / "runs given" / "gave away" never map to batting runs.
-  if (/\b(?:runs? conceded|conceded|gave away|runs? given|given up|give away|gave|give)\b/.test(q)) {
+  if (/\b(?:runs? conced(?:e|ed)|conced(?:e|ed)|gave away|runs? given|given up|give away|gave|give)\b/.test(q)) {
     return { kind: 'bowling', field: 'runsConceded' };
   }
   if (/\b(?:economy(?: rate)?)\b/.test(q)) return { kind: 'bowling', field: 'economy' };
@@ -240,7 +309,9 @@ function formatOverSummary(innings: InningsFacts, entry: InningsFacts['overTotal
 const SAFE_CHASE_COMPOUND = /\b(?:target and (?:the )?(?:required(?: run)? rate|rrr)|(?:required(?: run)? rate|rrr) and (?:the )?target|runs and balls (?:remaining|left|needed))\b/g;
 
 export function resolveQuestion(sheet: MatchFacts, question: string): AnswerPlan | null {
-  const q = normal(question);
+  const normalized = normal(question);
+  if (!normalized) return null;
+  const q = normalizeHindi(normalized);
   if (!q || unsupported.test(q)) return null;
   if (/\band\b/.test(q)) {
     // Allow only narrow, grounded chase compound phrases (e.g. "target and required rate").
@@ -279,16 +350,23 @@ export function resolveQuestion(sheet: MatchFacts, question: string): AnswerPlan
 
   const batters = battingScopes.flatMap((innings) => innings.scoreboard.batters.map((batter) => ({ innings, batter })));
   const bowlers = bowlingScopes.flatMap((innings) => innings.scoreboard.bowlers.map((bowler) => ({ innings, bowler })));
+  const matchedAllPlayers = matchPlayerNames(allPlayers, q, question);
+  const hasBowlingCue = /\b(?:conced(?:e|ed)|gave(?: away)?|give away|runs? given|given up|bowler|bowlers|bowling|bowled|bowl|expensive|economy|took)\b/.test(q)
+    || /\bwickets?\b.*\b(?:taken|took|take)\b/.test(q);
+  const hasBattingCue = /\b(?:scored|score|scoring|made|make|hit|batted|batting|bat|batter|batters|batsman|batsmen|fours?|4s|sixes|6s|boundaries|banaye|bane)\b/.test(q)
+    || /\bwickets?\b.*\b(?:lost|lose|fell)\b/.test(q);
 
   // 1. Requested specific over check runs BEFORE extras/score so unbowled overs never fall back to innings stats.
   const requestedOver = extractRequestedOver(q);
   if (requestedOver !== null) {
     if (requestedOver < 1) return null;
-    const isBowlingOver = /\b(?:conceded|bowler|bowling|wickets?)\b/.test(q);
-    const overInnings = (first || second)
-      ? scoped[0]
-      : team
-        ? (isBowlingOver ? bowlingScopes.at(-1) : battingScopes.at(-1))
+    // InningsFacts stores only team overTotals, so never answer per-player over questions with team totals.
+    if (matchedAllPlayers.length > 0) return null;
+    if (hasBattingCue && hasBowlingCue) return null;
+    const overInnings = team
+      ? (hasBowlingCue ? bowlingScopes.at(-1) : battingScopes.at(-1))
+      : (first || second)
+        ? scoped[0]
         : (sheet.innings.find((entry) => entry.innings === sheet.visibleInnings) ?? sheet.innings.at(-1));
     if (!overInnings) return null;
     if (requestedOver > sheet.oversLimit) {
@@ -308,28 +386,69 @@ export function resolveQuestion(sheet: MatchFacts, question: string): AnswerPlan
         `There is no recorded data for over ${requestedOver} in ${scopeLabel(overInnings)} yet.`,
       );
     }
-    // Do not substitute innings-wide extras when a caller asks specifically for extras in one over.
-    if (/\b(?:extras?|extra runs?|wides?|no balls?|byes?|leg byes?)\b/.test(q)) return null;
+    // Do not substitute innings-wide extras or team totals when a caller asks for an unsupported per-over metric.
+    if (UNSUPPORTED_OVER_METRIC.test(q)) return null;
     return formatOverSummary(overInnings, overEntry);
   }
 
   // 1b. Highest scoring / most expensive over (checked before top_scorer so "most runs" in an over is not misrouted)
   if (/\b(?:highest scoring over|most expensive over|best over|highest over|over produced the most runs|most runs in an over)\b/.test(q)) {
-    if (!active || !active.overTotals.length) return null;
-    if (team && scoped.length > 0 && battingScopes.length === 0) return null;
-    const highest = Math.max(0, ...active.overTotals.map((entry) => entry.runs));
-    const overs = active.overTotals.filter((entry) => entry.runs === highest);
+    if (matchedAllPlayers.length > 0) return null;
+    const isExpensive = /\b(?:most expensive over|most runs conceded in an over|highest over conceded)\b/.test(q);
+    const overTarget = team ? (isExpensive ? bowlingScopes.at(-1) : battingScopes.at(-1)) : active;
+    if (!overTarget || !overTarget.overTotals.length) return null;
+    const highest = Math.max(0, ...overTarget.overTotals.map((entry) => entry.runs));
+    const overs = overTarget.overTotals.filter((entry) => entry.runs === highest);
     const listText = overs.map((entry) => `${entry.over}${entry.complete ? '' : ' (partial)'}`).join(', ');
     return plan(
       'highest_over',
-      overs.map(({ over }) => factId(active, `overs/${over}/runs`)),
-      `Over${overs.length === 1 ? '' : 's'} ${listText} produced ${highest} runs in ${scopeLabel(active)}.`,
-      `The highest-scoring over in ${scopeLabel(active)} is over ${listText} with ${highest} runs.`,
+      overs.map(({ over }) => factId(overTarget, `overs/${over}/runs`)),
+      `Over${overs.length === 1 ? '' : 's'} ${listText} produced ${highest} runs in ${scopeLabel(overTarget)}.`,
+      `The highest-scoring over in ${scopeLabel(overTarget)} is over ${listText} with ${highest} runs.`,
+    );
+  }
+
+  // 1c. Bowler runs conceded ranking (checked before top_scorer so "conceded the most runs" never hits batting)
+  const isMostConceded = /\b(?:most|highest|maximum|max) (?:runs? )?(?:conced(?:e|ed)|given(?: away| up)?|gave(?: away)?)\b|\b(?:conced(?:e|ed)|given(?: away| up)?|gave(?: away)?) the (?:most|highest|maximum|max)(?: runs?)?\b/.test(q);
+  const isLeastConceded = /\b(?:least|fewest|lowest|minimum|min) (?:runs? )?(?:conced(?:e|ed)|given(?: away| up)?|gave(?: away)?)\b|\b(?:conced(?:e|ed)|given(?: away| up)?|gave(?: away)?) the (?:least|fewest|lowest|minimum|min)(?: runs?)?\b/.test(q);
+  if ((isMostConceded || isLeastConceded) && !(isMostConceded && isLeastConceded) && matchedAllPlayers.length === 0) {
+    if (team && scoped.length > 0 && bowlingScopes.length === 0) return null;
+    if (hasBattingCue) return null;
+    const intent = isLeastConceded ? 'least_runs_conceded' : 'most_runs_conceded';
+    const eligible = bowlers.filter(({ bowler }) => bowler.legalBalls > 0 || bowler.runsConceded > 0);
+    if (!eligible.length) {
+      return plan(
+        intent,
+        [],
+        'No bowler has bowled yet in the requested scope.',
+        'There are no recorded bowling figures in this scope yet.',
+      );
+    }
+    const targetValue = isLeastConceded
+      ? Math.min(...eligible.map(({ bowler }) => bowler.runsConceded))
+      : Math.max(...eligible.map(({ bowler }) => bowler.runsConceded));
+    const leaders = eligible.filter(({ bowler }) => bowler.runsConceded === targetValue);
+    const sameInnings = leaders.every(({ innings }) => innings.innings === leaders[0]!.innings.innings);
+    const scope = sameInnings ? ` in ${scopeLabel(leaders[0]!.innings)}` : '';
+    const rankWord = isLeastConceded ? 'fewest' : 'most';
+    const names = leaders.map(({ bowler, innings }) => `${bowler.name} (${innings.scoreboard.bowlingTeam})`).join(', ');
+    const primary = leaders.length === 1
+      ? `${names} has conceded the ${rankWord} runs (${targetValue})${scope}.`
+      : `${names} are tied for the ${rankWord} runs conceded with ${targetValue} run${targetValue === 1 ? '' : 's'}${scope}.`;
+    const alternate = leaders.length === 1
+      ? `With the ball${scope}, ${names} has conceded the ${rankWord} runs: ${targetValue}.`
+      : `Joint ${rankWord} runs conceded (${targetValue})${scope}: ${names}.`;
+    return plan(
+      intent,
+      leaders.map(({ innings, bowler }) => factId(innings, `bowlers/${bowler.name}/runsConceded`)),
+      primary,
+      alternate,
     );
   }
 
   // 2. Top scorer / best batter
   if (/\b(?:top scorer|leading scorer|highest scorer|highest run scorer|highest runs|most runs|top batter|top batsman|best batter|best batsman|batting the best|leading batter)\b/.test(q)) {
+    if (matchedAllPlayers.length > 0 || hasBowlingCue) return null;
     if (team && scoped.length > 0 && battingScopes.length === 0) return null;
     const eligible = batters.filter(({ batter }) => batter.balls > 0 || batter.runs > 0);
     const max = Math.max(-1, ...eligible.map(({ batter }) => batter.runs));
@@ -353,6 +472,7 @@ export function resolveQuestion(sheet: MatchFacts, question: string): AnswerPlan
 
   // 3. Best bowler / most wickets
   if (/\b(?:best bowler|top bowler|top wicket taker|most wickets|leading wicket taker|highest wicket taker)\b/.test(q)) {
+    if (matchedAllPlayers.length > 0 || hasBattingCue) return null;
     if (team && scoped.length > 0 && bowlingScopes.length === 0) return null;
     const bestBowler = /\b(?:best|top) bowler\b/.test(q);
     const eligible = bowlers.filter(({ bowler }) => (bestBowler ? bowler.legalBalls > 0 : bowler.wickets > 0));
@@ -531,6 +651,9 @@ export function resolveQuestion(sheet: MatchFacts, question: string): AnswerPlan
     if (!chase || target === null || target === undefined) {
       return plan('chase', [], 'The chase has not begun.', 'No target is being chased yet.');
     }
+    if (team && /\b(?:need|needed|needs|required|chasing|left|remaining|bachi|chahiye)\b/.test(q) && team !== chase.scoreboard.battingTeam) {
+      return null;
+    }
     const result = getMatchResult(chase.scoreboard, sheet.oversLimit);
     const wantsTarget = /\btarget\b/.test(q);
     const wantsRate = /\b(?:required (?:run )?rate|rrr)\b/.test(q);
@@ -687,9 +810,11 @@ export function resolveQuestion(sheet: MatchFacts, question: string): AnswerPlan
 
   // 11. Last over
   if (/\blast over\b/.test(q)) {
-    const lastOver = active.overTotals.at(-1);
-    if (!lastOver) return null;
-    return formatOverSummary(active, lastOver);
+    if (matchedAllPlayers.length > 0 || UNSUPPORTED_OVER_METRIC.test(q) || (hasBattingCue && hasBowlingCue)) return null;
+    const lastOverInnings = team ? (hasBowlingCue ? bowlingScopes.at(-1) : battingScopes.at(-1)) : active;
+    const lastOver = lastOverInnings?.overTotals.at(-1);
+    if (!lastOverInnings || !lastOver) return null;
+    return formatOverSummary(lastOverInnings, lastOver);
   }
 
   // 13. Fall of wickets

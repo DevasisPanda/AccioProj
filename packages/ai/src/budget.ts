@@ -12,6 +12,12 @@ export interface BudgetReservation {
   reason?: 'daily_budget' | 'minute_budget' | 'reserved_headroom';
 }
 
+export interface BudgetCapacityState {
+  available: boolean | null;
+  reason?: 'daily_budget' | 'minute_budget' | 'reserved_headroom';
+  retryAtMs?: number;
+}
+
 export interface SharedBudgetAdapter {
   consume(
     operation: AiOperation,
@@ -20,6 +26,8 @@ export interface SharedBudgetAdapter {
     nowMs: number,
   ): BudgetReservation | Promise<BudgetReservation>;
   hasCapacity?(priority: AiPriority, limits: AiBudgetLimits, nowMs: number): boolean;
+  getCapacityState?(priority: AiPriority, limits: AiBudgetLimits, nowMs: number): BudgetCapacityState;
+  refreshCapacity?(priority: AiPriority, limits: AiBudgetLimits, nowMs: number): Promise<BudgetReservation>;
   reset?(): void;
 }
 
@@ -126,6 +134,13 @@ class InProcessBudgetAdapter implements SharedBudgetAdapter {
     return this.evaluate(priority, limits, nowMs).allowed;
   }
 
+  getCapacityState(priority: AiPriority, limits: AiBudgetLimits, nowMs: number): BudgetCapacityState {
+    const check = this.evaluate(priority, limits, nowMs);
+    return check.allowed
+      ? { available: true }
+      : { available: false, ...(check.reason ? { reason: check.reason } : {}) };
+  }
+
   reset(): void {
     this.timestamps = [];
   }
@@ -160,16 +175,42 @@ export async function consumeBudget(
   return activeAdapter.consume(operation, priority, limits, nowMs);
 }
 
+export function getBudgetCapacityState(
+  priority: AiPriority,
+  limits: AiBudgetLimits,
+  nowMs: number,
+): BudgetCapacityState {
+  if (limits.dailyBudget <= 0) return { available: false, reason: 'daily_budget' };
+  if (limits.minuteBudget <= 0) return { available: false, reason: 'minute_budget' };
+  if (typeof activeAdapter.getCapacityState === 'function') {
+    return activeAdapter.getCapacityState(priority, limits, nowMs);
+  }
+  if (typeof activeAdapter.hasCapacity === 'function') {
+    return { available: activeAdapter.hasCapacity(priority, limits, nowMs) };
+  }
+  return { available: null };
+}
+
 export function hasBudgetCapacity(
   priority: AiPriority,
   limits: AiBudgetLimits,
   nowMs: number,
 ): boolean {
-  if (limits.dailyBudget <= 0 || limits.minuteBudget <= 0) return false;
-  if (typeof activeAdapter.hasCapacity === 'function') {
-    return activeAdapter.hasCapacity(priority, limits, nowMs);
+  return getBudgetCapacityState(priority, limits, nowMs).available === true;
+}
+
+export async function refreshBudgetCapacity(
+  priority: AiPriority,
+  limits: AiBudgetLimits,
+  nowMs = Date.now(),
+): Promise<BudgetReservation> {
+  if (limits.dailyBudget <= 0) return { allowed: false, reason: 'daily_budget' };
+  if (limits.minuteBudget <= 0) return { allowed: false, reason: 'minute_budget' };
+  if (typeof activeAdapter.refreshCapacity === 'function') {
+    return activeAdapter.refreshCapacity(priority, limits, nowMs);
   }
-  return true;
+  const state = getBudgetCapacityState(priority, limits, nowMs);
+  return state.available === false ? { allowed: false, reason: state.reason } : { allowed: true };
 }
 
 export function isCircuitOpen(nowMs = Date.now()): boolean {
@@ -197,6 +238,12 @@ export function acquireCircuitSlot(nowMs = Date.now()): { allowed: boolean; isPr
   if (halfOpenInFlight) return { allowed: false, isProbe: false };
   halfOpenInFlight = true;
   return { allowed: true, isProbe: true };
+}
+
+export function releaseCircuitProbeSlot(): void {
+  if (circuitState === 'half_open') {
+    halfOpenInFlight = false;
+  }
 }
 
 export function recordCircuitSuccess(): void {
@@ -287,6 +334,16 @@ export function resetAiState(): void {
 
 export interface RedisEvalClient {
   eval(script: string, numKeys: number, ...args: (string | number)[]): Promise<unknown>;
+  zcount?(key: string, min: string | number, max: string | number): Promise<number | string>;
+  zrangebyscore?(
+    key: string,
+    min: string | number,
+    max: string | number,
+    withScores: 'WITHSCORES',
+    limit: 'LIMIT',
+    offset: number,
+    count: number,
+  ): Promise<string[]>;
 }
 
 const REDIS_BUDGET_SCRIPT = `
@@ -300,14 +357,35 @@ redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 60000)
 redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now - 86400000)
 local minute_count = redis.call('ZCARD', KEYS[1])
 local daily_count = redis.call('ZCARD', KEYS[2])
-if daily_count >= daily_limit then return 1 end
-if minute_count >= minute_limit then return 2 end
-if daily_count >= daily_cap or minute_count >= minute_cap then return 3 end
+local oldest_min = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+local oldest_day = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+local min_reset = oldest_min[2] and (tonumber(oldest_min[2]) + 60000) or (now + 60000)
+local day_reset = oldest_day[2] and (tonumber(oldest_day[2]) + 86400000) or (now + 86400000)
+if daily_count >= daily_limit then return { 1, min_reset, day_reset, minute_count, daily_count } end
+if minute_count >= minute_limit then return { 2, min_reset, day_reset, minute_count, daily_count } end
+if daily_count >= daily_cap or minute_count >= minute_cap then return { 3, min_reset, day_reset, minute_count, daily_count } end
 redis.call('ZADD', KEYS[1], now, member)
 redis.call('PEXPIRE', KEYS[1], 61000)
 redis.call('ZADD', KEYS[2], now, member)
 redis.call('PEXPIRE', KEYS[2], 86401000)
-return 0
+local new_min_count = minute_count + 1
+local new_day_count = daily_count + 1
+if not oldest_min[2] then min_reset = now + 60000 end
+if not oldest_day[2] then day_reset = now + 86400000 end
+return { 0, min_reset, day_reset, new_min_count, new_day_count }
+`;
+
+const REDIS_CHECK_CAPACITY_SCRIPT = `
+local now = tonumber(ARGV[1])
+local min_cutoff = string.format('%.0f', now - 60000)
+local day_cutoff = string.format('%.0f', now - 86400000)
+local minute_count = redis.call('ZCOUNT', KEYS[1], '(' .. min_cutoff, '+inf')
+local daily_count = redis.call('ZCOUNT', KEYS[2], '(' .. day_cutoff, '+inf')
+local oldest_min = redis.call('ZRANGEBYSCORE', KEYS[1], '(' .. min_cutoff, '+inf', 'WITHSCORES', 'LIMIT', 0, 1)
+local oldest_day = redis.call('ZRANGEBYSCORE', KEYS[2], '(' .. day_cutoff, '+inf', 'WITHSCORES', 'LIMIT', 0, 1)
+local min_reset = oldest_min[2] and (tonumber(oldest_min[2]) + 60000) or (now + 60000)
+local day_reset = oldest_day[2] and (tonumber(oldest_day[2]) + 86400000) or (now + 86400000)
+return { minute_count, daily_count, min_reset, day_reset }
 `;
 
 /** Creates a Redis-backed shared AI budget adapter with safe in-process fallback on Redis errors. */
@@ -316,15 +394,121 @@ export function createRedisBudgetAdapter(
   keyPrefix = 'krikbuzz:ai:budget',
 ): SharedBudgetAdapter {
   let seq = 0;
+  let hasObserved = false;
+  let usingFallback = false;
+  let dailyBlocked: { untilMs: number; limit: number } | null = null;
+  let minuteBlocked: { untilMs: number; limit: number } | null = null;
+  let backgroundBlocked: { untilMs: number; minuteCap: number; dailyCap: number } | null = null;
   const fallback = new InProcessBudgetAdapter();
+
+  function pruneExpired(nowMs: number): void {
+    if (dailyBlocked && nowMs >= dailyBlocked.untilMs) dailyBlocked = null;
+    if (minuteBlocked && nowMs >= minuteBlocked.untilMs) minuteBlocked = null;
+    if (backgroundBlocked && nowMs >= backgroundBlocked.untilMs) backgroundBlocked = null;
+  }
+
+  function applyCounts(
+    minuteCount: number,
+    dailyCount: number,
+    minResetMs: number,
+    dayResetMs: number,
+    limits: AiBudgetLimits,
+    nowMs: number,
+  ): void {
+    hasObserved = true;
+    usingFallback = false;
+    const { minuteCap, dailyCap } = backgroundCaps(limits);
+    const safeMinReset = Number.isFinite(minResetMs) && minResetMs > nowMs
+      ? minResetMs
+      : nowMs + MINUTE_WINDOW_MS;
+    const safeDayReset = Number.isFinite(dayResetMs) && dayResetMs > nowMs
+      ? dayResetMs
+      : nowMs + DAY_WINDOW_MS;
+
+    dailyBlocked = dailyCount >= limits.dailyBudget
+      ? { untilMs: safeDayReset, limit: limits.dailyBudget }
+      : null;
+    minuteBlocked = minuteCount >= limits.minuteBudget
+      ? { untilMs: safeMinReset, limit: limits.minuteBudget }
+      : null;
+    if (dailyCount >= dailyCap || minuteCount >= minuteCap) {
+      const untilMs = Math.max(
+        dailyCount >= dailyCap ? safeDayReset : 0,
+        minuteCount >= minuteCap ? safeMinReset : 0,
+      );
+      backgroundBlocked = { untilMs, minuteCap, dailyCap };
+    } else {
+      backgroundBlocked = null;
+    }
+  }
+
+  function applyScalarCode(code: number, priority: AiPriority, limits: AiBudgetLimits, nowMs: number): void {
+    hasObserved = true;
+    usingFallback = false;
+    const { minuteCap, dailyCap } = backgroundCaps(limits);
+    if (code === 0) {
+      dailyBlocked = null;
+      minuteBlocked = null;
+      if (priority === 'background') backgroundBlocked = null;
+      return;
+    }
+    if (code === 1) {
+      dailyBlocked = { untilMs: nowMs + DAY_WINDOW_MS, limit: limits.dailyBudget };
+      return;
+    }
+    if (code === 2) {
+      minuteBlocked = { untilMs: nowMs + MINUTE_WINDOW_MS, limit: limits.minuteBudget };
+      return;
+    }
+    if (code === 3) {
+      backgroundBlocked = { untilMs: nowMs + MINUTE_WINDOW_MS, minuteCap, dailyCap };
+    }
+  }
+
+  function getRedisCapacityState(priority: AiPriority, limits: AiBudgetLimits, nowMs: number): BudgetCapacityState {
+    if (limits.dailyBudget <= 0) return { available: false, reason: 'daily_budget' };
+    if (limits.minuteBudget <= 0) return { available: false, reason: 'minute_budget' };
+    if (usingFallback) return fallback.getCapacityState!(priority, limits, nowMs);
+    pruneExpired(nowMs);
+    if (dailyBlocked && limits.dailyBudget <= dailyBlocked.limit) {
+      return { available: false, reason: 'daily_budget', retryAtMs: dailyBlocked.untilMs };
+    }
+    if (minuteBlocked && limits.minuteBudget <= minuteBlocked.limit) {
+      return { available: false, reason: 'minute_budget', retryAtMs: minuteBlocked.untilMs };
+    }
+    if (priority === 'background') {
+      const { minuteCap, dailyCap } = backgroundCaps(limits);
+      if (minuteCap <= 0 || dailyCap <= 0) {
+        return { available: false, reason: 'reserved_headroom' };
+      }
+      if (backgroundBlocked && (dailyCap <= backgroundBlocked.dailyCap || minuteCap <= backgroundBlocked.minuteCap)) {
+        return { available: false, reason: 'reserved_headroom', retryAtMs: backgroundBlocked.untilMs };
+      }
+    }
+    if (!hasObserved) return { available: null };
+    return { available: true };
+  }
+
+  async function readOldestResetMs(key: string, cutoffMs: number, windowMs: number, nowMs: number): Promise<number> {
+    if (typeof redis.zrangebyscore !== 'function') return nowMs + windowMs;
+    const oldest = await redis.zrangebyscore(key, `(${cutoffMs}`, '+inf', 'WITHSCORES', 'LIMIT', 0, 1);
+    if (Array.isArray(oldest) && oldest.length >= 2) {
+      const score = Number(oldest[1]);
+      if (Number.isFinite(score)) return score + windowMs;
+    }
+    return nowMs + windowMs;
+  }
+
   return {
     async consume(operation, priority, limits, nowMs) {
+      if (limits.dailyBudget <= 0) return { allowed: false, reason: 'daily_budget' };
+      if (limits.minuteBudget <= 0) return { allowed: false, reason: 'minute_budget' };
       const { minuteCap, dailyCap } = priority === 'background'
         ? backgroundCaps(limits)
         : { minuteCap: limits.minuteBudget, dailyCap: limits.dailyBudget };
       const member = `${nowMs}:${operation}:${++seq}:${Math.random().toString(36).slice(2, 10)}`;
       try {
-        const code = Number(await redis.eval(
+        const raw = await redis.eval(
           REDIS_BUDGET_SCRIPT,
           2,
           `${keyPrefix}:min`,
@@ -335,18 +519,101 @@ export function createRedisBudgetAdapter(
           minuteCap,
           dailyCap,
           member,
-        ));
+        );
+        let code: number;
+        if (Array.isArray(raw) && raw.length >= 5) {
+          code = Number(raw[0]);
+          const minResetMs = Number(raw[1]);
+          const dayResetMs = Number(raw[2]);
+          const minuteCount = Number(raw[3]);
+          const dailyCount = Number(raw[4]);
+          if (Number.isFinite(minuteCount) && Number.isFinite(dailyCount)) {
+            applyCounts(minuteCount, dailyCount, minResetMs, dayResetMs, limits, nowMs);
+          } else {
+            applyScalarCode(code, priority, limits, nowMs);
+          }
+        } else {
+          code = Number(raw);
+          if (code === 0 || code === 1 || code === 2 || code === 3) {
+            applyScalarCode(code, priority, limits, nowMs);
+          }
+        }
         if (code === 0) return { allowed: true };
         if (code === 1) return { allowed: false, reason: 'daily_budget' };
         if (code === 2) return { allowed: false, reason: 'minute_budget' };
         if (code === 3) return { allowed: false, reason: 'reserved_headroom' };
       } catch {
         // Fall back locally so transient Redis blips do not silently crash AI routes or scoring.
+        usingFallback = true;
         return fallback.consume(operation, priority, limits, nowMs);
       }
+      usingFallback = true;
       return fallback.consume(operation, priority, limits, nowMs);
     },
+    hasCapacity(priority, limits, nowMs) {
+      return getRedisCapacityState(priority, limits, nowMs).available === true;
+    },
+    getCapacityState(priority, limits, nowMs) {
+      return getRedisCapacityState(priority, limits, nowMs);
+    },
+    async refreshCapacity(priority, limits, nowMs) {
+      if (limits.dailyBudget <= 0) return { allowed: false, reason: 'daily_budget' };
+      if (limits.minuteBudget <= 0) return { allowed: false, reason: 'minute_budget' };
+      try {
+        let minuteCount: number;
+        let dailyCount: number;
+        let minResetMs = nowMs + MINUTE_WINDOW_MS;
+        let dayResetMs = nowMs + DAY_WINDOW_MS;
+        if (typeof redis.zcount === 'function') {
+          const minCutoff = nowMs - MINUTE_WINDOW_MS;
+          const dayCutoff = nowMs - DAY_WINDOW_MS;
+          const [minRaw, dayRaw] = await Promise.all([
+            redis.zcount(`${keyPrefix}:min`, `(${minCutoff}`, '+inf'),
+            redis.zcount(`${keyPrefix}:day`, `(${dayCutoff}`, '+inf'),
+          ]);
+          minuteCount = Number(minRaw);
+          dailyCount = Number(dayRaw);
+          const { minuteCap, dailyCap } = backgroundCaps(limits);
+          if (minuteCount > 0 && minuteCount >= minuteCap) {
+            minResetMs = await readOldestResetMs(`${keyPrefix}:min`, minCutoff, MINUTE_WINDOW_MS, nowMs);
+          }
+          if (dailyCount > 0 && dailyCount >= dailyCap) {
+            dayResetMs = await readOldestResetMs(`${keyPrefix}:day`, dayCutoff, DAY_WINDOW_MS, nowMs);
+          }
+        } else {
+          const raw = await redis.eval(
+            REDIS_CHECK_CAPACITY_SCRIPT,
+            2,
+            `${keyPrefix}:min`,
+            `${keyPrefix}:day`,
+            nowMs,
+          );
+          if (!Array.isArray(raw) || raw.length < 4) {
+            throw new Error('Unexpected Redis capacity response');
+          }
+          minuteCount = Number(raw[0]);
+          dailyCount = Number(raw[1]);
+          minResetMs = Number(raw[2]);
+          dayResetMs = Number(raw[3]);
+        }
+        if (!Number.isFinite(minuteCount) || !Number.isFinite(dailyCount)) {
+          throw new Error('Invalid Redis capacity count');
+        }
+        applyCounts(minuteCount, dailyCount, minResetMs, dayResetMs, limits, nowMs);
+        const state = getRedisCapacityState(priority, limits, nowMs);
+        return state.available === false ? { allowed: false, reason: state.reason } : { allowed: true };
+      } catch {
+        usingFallback = true;
+        const state = fallback.getCapacityState!(priority, limits, nowMs);
+        return state.available === false ? { allowed: false, reason: state.reason } : { allowed: true };
+      }
+    },
     reset() {
+      hasObserved = false;
+      usingFallback = false;
+      dailyBlocked = null;
+      minuteBlocked = null;
+      backgroundBlocked = null;
       fallback.reset();
     },
   };

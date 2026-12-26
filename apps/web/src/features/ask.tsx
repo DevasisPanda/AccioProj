@@ -212,7 +212,7 @@ export function AskPanel({
         <div className="feature-icon feature-icon--green"><Sparkles size={21} aria-hidden="true" /></div>
         <div className="ask-heading-text">
           <h2>Ask the Match</h2>
-          <p>Answers grounded in recorded match data.</p>
+          <p>Answers grounded in recorded match data. Supports English, Hinglish, and common Hindi score questions.</p>
         </div>
         <span className={`ai-badge ai-badge--${aiStatus.status}`} title={`AI mode: ${aiStatus.mode}`}>
           <span className="ai-dot" aria-hidden="true" />
