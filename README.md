@@ -1,67 +1,239 @@
 # Krikbuzz Live
 
-Krikbuzz Live is a mobile cricket match centre where fans can follow a continuously simulated match, recover missed deliveries, predict the next over, talk to other fans and ask questions grounded in the scorebook.
+Krikbuzz Live is a real-time, mobile-first cricket match centre engineered for Indian cricket fans. It pairs a continuously simulated cricket match with durable PostgreSQL sequencing, gapless WebSocket replay, Redis-backed multi-instance fan-out, atomic over predictions, moderated fan chat, grounded AI Q&A/commentary/summaries, grounded SVG cricket visualizations, Light/Dark/System theming, offline scorecard recovery, Web Push wicket alerts, and voice-enabled match questions.
 
-See the [release review and prioritized fixes](docs/evidence/release-review.md) and the [AI key setup and usage guide](docs/ai-setup.md). The [implementation evidence](docs/evidence/local.md) records earlier local results. The [verification matrix](tests/README.md) describes the full acceptance criteria.
+> **Engineering status:** All 13 defects identified in the [release review](docs/evidence/release-review.md) have been fixed and covered by regression tests (`72/72` unit tests, `24/24` Python runner tests, `11/11` Chromium regression/visual/accessibility tests, strict TypeScript, ESLint, and production Vite build all passing). Live PostgreSQL/Redis integration, contract, two-node Compose, and 50-client realtime gates are ready to rerun once Docker Desktop is started. Real-provider (`AI-4`), physical-device (`BONUS-2`/`BONUS-3`), and public HTTPS/WSS (`REL-1`/`RUN-1`) checks remain explicitly blocked pending authorized keys, devices, and hosting. See [FINAL_REPORT.md](docs/improvements/FINAL_REPORT.md).
 
-## Run locally
+## Feature Highlights
 
-Prerequisites are Node 22, npm, Python 3.11 and a running Docker engine. Copy `.env.example` into `.env` for a fresh checkout and supply the required private values. Existing local configuration is preserved.
+- **Always-live cricket match centre:** Continuous weighted delivery simulation (`demo`, India vs Australia, 20-over innings, 2 s nominal cadence) with monotonic per-match `seq` across innings, match cycles, and restarts.
+- **Accurate cricket engine:** Pure reducer (`@krikbuzz/cricket`) handling wides, no-balls (with bat runs), byes, leg-byes, run-outs, strike rotation, bowler rotation, chase equations, terminal match results (`getMatchResult`), extras, fall of wickets, partnerships, and over totals.
+- **Gapless realtime & replay:** Native WebSockets (`ws`) with `REPLAYING -> DRAINING -> LIVE` buffer-and-drain protocol, contiguous head reconciliation, non-ball recovery after Redis subscriber gaps, slow-peer protection, heartbeats, and single serialization per room broadcast.
+- **Over predictions & live leaderboard:** Atomic `FOR SHARE` match-lock admission (conflicting with `appendBall`'s `FOR UPDATE` lock), unique DB constraints, 10/3/0 scoring matrix, void handling on unplayed overs, personal rank outside top 50, accuracy/streak stats, and previous-cycle standings.
+- **Fan chat & safe moderation:** Shared Redis sliding-window rate limiter (5 attempts / 10 s, HTTP 429 with `Retry-After`), closed-category moderation schema rejecting contradictory model replies, safe fallback policy (422 confirmed abuse, 503 uncertain), draft preservation, and unread-aware auto-scroll.
+- **Grounded AI stack:** Pluggable `gemini` / `groq` / `openrouter` / `openai` adapter with shared Redis budgets, interactive headroom reservation, circuit breaker, single transient retry with jitter, token telemetry, multilingual English/Hindi/Hinglish Ask the Match, strict scope & batting/bowling metric validation, varied commentary, deduplicated 3-highlight innings summaries, and subtle AI availability indicator.
+- **Broadcast-grade responsive UI:** Light/Dark/System theme (no-flash external `/theme-init.js` under strict CSP `script-src 'self'`), live crease strip (striker, non-striker, bowler, partnership, extras), expandable scorecard (batting, bowling, extras, FoW, partnerships, innings 1/2 switcher), pure SVG cricket charts with accessible data-table equivalents, independent panel error/retry states, and landscape (`812×375`) support.
+- **Progressive enhancements (bonus):** Installable offline PWA with coalesced IndexedDB public snapshots, Web Push wicket alerts with safe IPv4/IPv6 SSRF protection and DNS pinning, and English/Hindi (`en-IN` / `hi-IN`) editable voice questions with optional speech readback.
+
+## Technology Stack
+
+| Layer | Technologies |
+| --- | --- |
+| Frontend | React 19, Vite 6, TypeScript 5.9, Tailwind CSS 4, Lucide icons, pure SVG charts, Service Worker, IndexedDB, Web Speech API |
+| Backend | Node.js 22, Express 5, native WebSockets (`ws`), Zod, Argon2id (`argon2`), JWT (`jsonwebtoken`), `ioredis` |
+| Worker | Node.js 22 durable job runner, `web-push`, pinned DNS HTTPS agent |
+| Data | PostgreSQL 16, Drizzle ORM + forward SQL migrations, Redis 7 |
+| Edge / Infra | Docker Compose (single + `scale` profile), multi-stage non-root Dockerfile (`USER node`), Nginx, GitHub Actions CI |
+| QA / Tooling | Vitest, Playwright + Axe (`@axe-core/playwright`), Python 3.11 verification orchestrator (`verification.py`), ESLint 9 |
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+  Fan["React PWA & Service Worker"] -->|HTTPS / WSS| Edge["Nginx (TLS & Trusted IP)"]
+  Edge --> A["API / WS Instance A"]
+  Edge --> B["API / WS Instance B (scale)"]
+  A -->|Transactions & Reads| DB[("PostgreSQL 16")]
+  B -->|Transactions & Reads| DB
+  A <-->|Pub/Sub, Quotas & AI Budget| R[("Redis 7")]
+  B <-->|Pub/Sub, Quotas & AI Budget| R
+  W["Background Worker"] <-->|Leased Jobs & Outbox| DB
+  W <-->|Shared AI Budget| R
+  A -->|Moderation & Ask| LLM["Configured LLM Provider"]
+  B -->|Moderation & Ask| LLM
+  W -->|Commentary & Summaries| LLM
+  W -->|Wicket Alerts (Pinned DNS)| Push["Web Push Service"]
+```
+
+For all 10 architecture, sequence, and recovery Mermaid diagrams plus full defense answers, see [docs/walkthrough.md](docs/walkthrough.md).
+
+## Database Design
+
+Key PostgreSQL tables (migrations in `packages/db/migrations/0000_initial.sql` and `0001_operational_indexes.sql`):
+
+| Table | Purpose & Key Constraints |
+| --- | --- |
+| `users` | Canonical lowercase email (unique), Argon2id `password_hash`, `role` (`fan`/`admin`). |
+| `matches` | Match metadata, `last_seq` bigint, `match_cycle`, `current_innings`, `overs_limit`, `next_delivery_at`, `score_state`, `next_prediction`. |
+| `rosters` | Immutable versioned 11-player rosters per team with `can_bowl` flags. |
+| `balls` | Authoritative append-only deliveries, unique `(match_id, seq)`, strict legality/extras/dismissal checks, immutable `score_after` & `slot_after`, late `commentary` & `commentary_source`. |
+| `predictions` | Unique `(match_id, match_cycle, user_id, innings, over_number)`, bucket checks (`0-5`/`6-10`/`11+`), score checks (`pending`/`void` vs `scored` `0|3|10`). |
+| `chat_messages` | Approved messages only (trimmed 1–300 Unicode code points), indexed `(match_id, created_at DESC, id DESC)`. |
+| `innings_summaries` | Unique `(match_id, match_cycle, innings)`, composite FK to closing ball, exactly 3 nonempty highlight strings. |
+| `outbox` | Durable event handoff table with unique `event_key`, lease columns, pending partial index, and safe 24 h dispatched compaction. |
+| `jobs` | Durable worker jobs (`commentary`, `summary`, `push`) with unique `job_key`, expiring leases, retry counts, and failed-job index. |
+| `push_subscriptions` / `push_deliveries` | Account-bound Web Push endpoints (unique `(match_id, endpoint)`) and per-wicket deduplication ledger. |
+
+Operational indexes (`0001_operational_indexes.sql`) keep worker repair scans bounded (last 500 seqs), outbox compaction fast, failed-job inspection indexed, and innings queries fast as history grows. Run `reconcileMatchState(pool, matchId)` from `packages/db/src/reconcile.ts` after a database restore to confirm contiguous `1..last_seq` history before reopening writes.
+
+## Local Installation & Startup
+
+Prerequisites: Node.js 22+, npm 10+, Python 3.11+, and Docker Desktop (for PostgreSQL, Redis, and Compose stacks).
+
+### 1. Configure environment
+
+For a fresh checkout, copy `.env.example` into `.env` and replace placeholder secrets privately. Never commit `.env`.
+
+| Variable | Default / Example | Purpose |
+| --- | --- | --- |
+| `NODE_ENV` | `development` | `development`, `test`, or `production` (`production` requires HTTPS, Redis, and `LLM_MODE=real`). |
+| `PORT` | `3000` | Internal HTTP/WS listener port. |
+| `INSTANCE_ID` | `local` | Diagnostic instance identifier (`api-a`, `api-b`, `worker`). |
+| `PUBLIC_ORIGIN` | `http://localhost:8080` | Exact allowed origin for HTTP/WS policy. |
+| `DATABASE_URL` | `postgresql://...` | Primary PostgreSQL URL. |
+| `TEST_DATABASE_URL` | `postgresql://..._test` | Isolated test database (must differ from `DATABASE_URL` outside `NODE_ENV=test`). |
+| `REDIS_ENABLED` | `true` | Shared Redis toggle (`false` only allowed in single-node non-scale dev). |
+| `REDIS_URL` | `redis://127.0.0.1:16379` | Redis connection URL. |
+| `SCALE_MODE` | `false` | When `true`, enforces `REDIS_ENABLED=true` and verifies Redis `PING` + `PSUBSCRIBE` before listening. |
+| `TRUST_PROXY` | `false` | Express `trust proxy` (`1` behind single Nginx proxy in Compose). |
+| `EXPOSE_INSTANCE_ID` | `false` | Opt-in `X-Krikbuzz-Instance` header for proving two-node load-balancer distribution. |
+| `JWT_SECRET` | 32+ random chars | HS256 signing secret (rejects placeholders/low entropy). |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | required for seed | Seeded administrator credentials (never promoted over an existing fan account). |
+| `ENABLE_SIMULATOR` | `true` | Enables automatic ball generation loop. |
+| `BALL_INTERVAL_MS` | `2000` | Delivery target interval (validated `< 3000` ms). |
+| `LLM_MODE` | `degraded` | `real`, `degraded`, or `test`. |
+| `LLM_PROVIDER` | empty | `gemini`, `groq`, `openrouter`, or `openai`. |
+| `LLM_MODEL` / `LLM_API_KEY` | empty | Server-side provider model ID and API key. |
+| `AI_DAILY_BUDGET` / `AI_MINUTE_BUDGET` | `5000` / `60` | Shared provider call budgets with reserved interactive headroom. |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | empty | Optional Web Push VAPID credentials. |
+| `PUSH_ALLOWED_HOSTS` | FCM / Mozilla / Apple | Exact allowed HTTPS push-service hostnames. |
+
+### 2. Single-node Docker stack
 
 ```sh
 docker compose up --build -d
 ```
 
-Open [the local match centre](http://127.0.0.1:8080). The stack applies migrations, creates the demo and starts delivery automatically. To include both upstreams, run `docker compose --profile scale up --build -d` and open [the load-balanced match centre](http://127.0.0.1:8081).
+Open `http://127.0.0.1:8080`. Migrations, demo seeding, simulation, worker, Redis, and PostgreSQL start automatically.
 
-For development on the host, run the data services in Compose and use npm for the application.
+### 3. Two-instance load-balanced Docker stack
+
+```sh
+docker compose --profile scale up --build -d
+```
+
+Open `http://127.0.0.1:8081` (Nginx balancing `api` and `api-b` with `SCALE_MODE=true` and shared Redis). To prove real upstream switching during load verification, set `EXPOSE_INSTANCE_ID=true` when launching the local scale profile.
+
+### 4. Host development mode
 
 ```sh
 docker compose up -d db redis
 npm ci
 npm run build
 npm run dev
+# Optional in another terminal for frontend hot reload:
+npm run web
 ```
 
-Open [the host application](http://localhost:3000). For frontend hot reload, run `npm run web` in another terminal and open [the Vite development server](http://127.0.0.1:5173). The frontend proxies API and WebSocket calls to the backend.
+## Required API & WebSocket Contract
 
-The administrator email and password come from your local `.env`. Use public signup to create a fan.
+All evaluator-required endpoints remain strictly backward-compatible:
 
-Configure `LLM_MODE=real`, `LLM_PROVIDER`, `LLM_MODEL` and `LLM_API_KEY` for real model operations. The explicit degraded mode provides deterministic commentary, grounded answers and a limited moderation fallback. VAPID settings enable wicket notifications. Browser speech and push availability depend on the device.
-
-## Start here
-
-| If you are… | Read in this order | First action once implementation is authorized |
+| Method & Path | Access | Response / Rules |
 | --- | --- | --- |
-| Coordinating a build | [Scope and decisions](docs/requirements.md) → [implementation plan](IMPLEMENTATION_PLAN.md) → [task board](docs/tasks.md) | Assign only ready tasks in the earliest unfinished step. |
-| Implementing one task | [Agent instructions](AGENTS.md) → assigned task row → linked step guide → relevant folder guide | Write down the test that should fail before the change. |
-| Reviewing a change | [Architecture](ARCHITECTURE.md) → [wire contract](packages/contracts/README.md) → [verification matrix](tests/README.md) | Match the work to one observable acceptance check and one failure case. |
-| Building the experience | [Design](DESIGN.md) → [browser behaviour](apps/web/README.md) → [step 8](docs/steps/08-client.md) | Use the same fixture on mobile, desktop and offline. |
-| Verifying or presenting | [Fixtures](tests/fixtures/README.md) → [verification.py specification](verification.py.md) → [walkthrough](docs/walkthrough.md) | Distinguish deterministic evidence from measured live behaviour. |
+| `GET /api/health` | Public | `200 {"status":"ok"}` (`503 {"status":"unavailable"}` on DB error). |
+| `POST /api/auth/signup` | Public | `201 {token, user}` (`role` always `fan`; duplicate `409`). |
+| `POST /api/auth/login` | Public | `200 {token, user}` (uniform `401` on invalid credentials; shared auth rate limit). |
+| `GET /api/matches` | Public | `200 Match[]` including live `demo`. |
+| `GET /api/matches/:id/balls?since=SEQ` | Public | `200 {"balls":[...]}` — complete contiguous ascending suffix through captured head (streamed under backpressure with integrity check). |
+| `POST /api/matches/:id/predictions` | Bearer | `201 {prediction}` — buckets `0-5`, `6-10`, `11+`; `409` when locked or duplicate. |
+| `GET /api/matches/:id/leaderboard` | Public | `200 Leader[]` (top 50; additive `?cycle=N` supported). |
+| `POST /api/matches/:id/chat` | Bearer | `201 {message}` — max 5/10 s (`429` + `Retry-After`), abuse `422`, uncertain `503`. |
+| `POST /api/matches/:id/ask` | Public | `200 {"answer":"..."}` — grounded answer or refusal. |
+| `POST /api/matches/:id/simulate` | Admin Bearer | `200 {ball, scoreboard}` (`401` unauthenticated, `403` fan). |
+| `WS /ws?matchId=demo&since=SEQ` | Public | Ordered JSON frames (`ball`, `commentary`, `leaderboard`, `chat`, `innings_summary`, `synced`). |
 
-## What must hold throughout a match
+### Additive Endpoints
 
-1. `demo` emits a stored delivery at least once every three seconds, including across innings and repeated matches. Its delivery sequence keeps increasing.
-2. Every connected, healthy client receives every new ball in under one second. Reconnecting fans see the missing prefix in order before returning to live updates.
-3. A wide changes the team total and locks predictions for that over even if the overs display stays unchanged.
-4. One accepted prediction per person, cycle, innings and over earns exactly 10, 3 or 0 points when that over closes.
-5. Only approved chat reaches storage or a socket. The sixth attempt inside ten seconds is rate limited.
-6. A slow model cannot delay scoring or delivery. Every published number in an answer must be tied to the requested fact in a stored match snapshot.
+- `GET /api/matches/:id/balls/page?before=SEQ&limit=50` — Bounded keyset pagination for UI "Load older".
+- `GET /api/matches/:id/leaderboard/me?cycle=N` (Bearer) — Personal rank (including `#51+`), accuracy %, streak, hit/miss breakdown.
+- `GET /api/matches/:id/chat?limit=50` — Chronological approved chat history.
+- `GET /api/matches/:id/predictions/me` (Bearer) — Caller's prediction history across adjacent cycles.
+- `GET /api/matches/:id/summaries?cycle=N` — Persisted innings summaries and 3 grounded highlights.
+- `GET /api/ai/status` — Public AI availability (`available` / `limited` / `unavailable`, zero secrets).
+- `GET /api/ops/status` — Sanitized aggregate DB/Redis/hub/relay/outbox/worker/AI metrics (no secrets or user data).
+- `GET /api/push/key`, `GET /api/push/status` (Bearer), `POST /api/push/subscribe` (Bearer), `DELETE /api/push/subscribe` (Bearer).
 
-## Where decisions live
+## Cricket & Prediction Rules
 
-| Question | Authoritative project document |
-| --- | --- |
-| What comes from each source, and what did we choose? | [Requirements and interpretation register](docs/requirements.md) |
-| What goes in each future file? | [Project structure](docs/structure.md) |
-| What is sent over HTTP and WebSocket? | [Contract catalogue](packages/contracts/README.md) |
-| What is durable and what must be atomic? | [Database design](packages/db/README.md) and [server flows](apps/server/README.md) |
-| How are runs, wickets and rankings calculated? | [Cricket rules](packages/cricket/README.md) |
-| What happens during a reconnect? | [Realtime protocol](docs/realtime.md) |
-| How do model outputs become safe to show? | [AI specification](packages/ai/README.md) and [worker jobs](apps/worker/README.md) |
-| How do two processes, secrets and outages work? | [Operations plan](infra/README.md) |
-| How do agents exchange evidence? | [Handoff form](docs/handoff.md) |
+- **Deliveries:** 6 legal deliveries per over; wides and no-balls are illegal for overs. Byes/leg-byes do not charge the bowler. Strike swaps on odd physical runs and at end of continuing over. At least 5 bowlers rotate for 20 overs.
+- **Terminal Results:** Single `getMatchResult(score, oversLimit)` helper computes chasing win by wickets, defending win by runs, tie, all-out loss, winning wide, and final-ball win. Live chase text (`Need X from Y balls`, `RRR`) is never rendered after completion.
+- **Predictions:** Exact match = `10` pts, adjacent bucket = `3` pts, opposite bucket = `0` pts. First recorded delivery (even illegal) locks the over. Partial started overs settle at innings end; unstarted overs are void.
 
-## Verification
+## AI Grounding, Moderation & Cost Controls
 
-Use `npm run check`, `npm test`, `npm run test:e2e`, `npm run test:runner` and `python verification.py --list`. Build the browser bundle before running end-to-end tests. For a running demo, `npm run test:realtime` measures 50 independent clients and ten reconnects. Set `BASE_URL` to the authorized target. The release profile requires a real provider, live deployment and the evidence described in the [verification guide](verification.py.md).
+- **Grounding:** Every Ask query builds a repeatable-read snapshot fact sheet (`packages/ai/src/facts.ts`), strictly validates teams, players, innings, bowled overs, and batting-vs-bowling metrics (`packages/ai/src/ask.ts`), and refuses unsupported/ambiguous/future/injection requests with HTTP 200. All numbers are server-rendered — model-authored digits never reach users.
+- **Moderation:** Closed `ALLOWED_CATEGORIES` / `BLOCKED_CATEGORIES` schema rejects contradictory pairs (e.g. `{allowed: true, category: "threat"}`) and arbitrary text. Obvious abuse blocks deterministically (422); uncertain classification during fallback/outage fails closed (503).
+- **Budgets & Resilience:** `packages/ai/src/budget.ts` enforces daily/minute budgets (Redis-backed across API and worker when Redis is enabled), reserves headroom for interactive moderation, opens a circuit breaker after 5 consecutive failures (30 s cooldown + single half-open probe), bounds retries (max 1 transient retry with jitter), and records sanitized token/fallback/timeout metrics. See [docs/ai-setup.md](docs/ai-setup.md).
+
+## Bonus Features
+
+- **Offline PWA (`BONUS-1`):** Service worker precaches only static shell assets (including `/theme-init.js`, never `/api/*` or tokens). Public score and cursor persist atomically in IndexedDB with coalesced writes (400 ms debounce / 2 s maxWait + flush on hide/unload) and display last-sync age offline.
+- **Wicket Alerts (`BONUS-2`):** Separate IPv4/IPv6 `BlockList` SSRF checks + IPv4-mapped IPv6 inspection + DNS pinning; transient DNS/network errors retry within the 60 s freshness window (per-send check) without revoking subscriptions; only `404`/`410`/permanent endpoint errors revoke. Notifications deduplicate by committed `matchId`/`seq` tag and never fire for replay.
+- **Voice Ask (`BONUS-3`):** Feature-detected Web Speech recognition with `en-IN` / `hi-IN` language selector, editable transcript (never auto-submitted), cancellation safety on stop/tab change/hide, optional speech synthesis readback with stop control, and full text fallback when unsupported or denied.
+
+## Testing & Verification
+
+```sh
+# Static checks, unit tests, runner self-tests, and production build (no Docker required)
+npm run check
+npm run test:unit
+npm run test:runner
+npm run build
+npx playwright test tests/e2e/regressions.spec.ts
+
+# Full database-backed suites (requires PostgreSQL + Redis via Docker Compose)
+npm run test:integration
+npm run test:contract
+npm run test:e2e
+
+# Verification runner catalogue & realtime benchmarks
+python verification.py --list
+npm run test:realtime
+python verification.py --profile local --gate LOAD-1 --gate LOAD-2 --base-url http://127.0.0.1:8081 --timeout 200
+
+# Optional staged local capacity test (100 | 250 | 500 | 1000)
+npx tsx tests/realtime/capacity.ts --clients 100 --window 20s --url http://127.0.0.1:8080
+
+# Real AI provider suite (requires authorized LLM_MODE=real credentials)
+npm run test:providers
+```
+
+### Measured Results
+
+| Suite / Benchmark | Result | Scope |
+| --- | --- | --- |
+| `npm run check` (`tsc` + `eslint`) | **Pass** (0 errors) | Current revision |
+| `npm run test:unit` | **72/72 pass** (8 files) | Current revision (up from 30) |
+| `npm run test:runner` | **24/24 pass** | Current revision (up from 21) |
+| `npm run build` | **Pass** (`390.57 kB` JS / `114.23 kB` gzip, `48.00 kB` CSS, `sw.js` `2.35 kB`) | Current revision |
+| `tests/e2e/regressions.spec.ts` | **11/11 pass** (Light & Dark Axe WCAG 2A/2AA clean, 320–1920 px overflow-free) | Current revision (built `dist` + mocked WS/API) |
+| 50-client realtime (`127.0.0.1:8081`) | **2,280/2,280 pairs**, 0 missing, 0 dup, median 31 ms, p95 64 ms, p99 86 ms, max 218 ms, max ball gap 2,107 ms, 10/10 reconnects (15 s) | Historical baseline (`9d86801`) — rerun pending Docker |
+
+## Deployment Readiness
+
+- Multi-stage `infra/server.Dockerfile` runs as non-root `USER node` with only runtime files, `apps/web/dist`, and migrations (excluding tests/docs/artifacts). Note: `tsx` remains in runtime image until `@krikbuzz/*` workspace packages publish compiled JS.
+- Nginx configs (`infra/nginx/single.conf`, `infra/nginx/scale.conf`) disable `server_tokens`, enforce `64k` body limits, preserve upstream keepalive, disable buffering for WS, and forward `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host`.
+- Production hosting requires always-on Node.js (no sleep-to-zero), managed PostgreSQL 16 + Redis 7, HTTPS/WSS termination, configured `LLM_MODE=real` provider key, VAPID keys for push, and backup/restore drills.
+
+## Known Limitations & External Blockers
+
+- **Docker/PostgreSQL/Redis:** Stopped in the current local execution environment, so fresh live reruns of integration, contract, full-stack E2E, Compose, and 50-client/capacity benchmarks await starting Docker Desktop.
+- **AI-4 (real provider):** No live provider API key run executed in this environment.
+- **BONUS-2 / BONUS-3 (physical devices):** Live phone Web Push delivery and real microphone/speech readback require supported physical devices.
+- **REL-1 / RUN-1 (public link):** Authorized HTTPS/WSS deployment URL required for public verification.
+- **100,000-fan capacity:** Discussed analytically with measured payload sizes in [docs/walkthrough.md](docs/walkthrough.md); not claimed without distributed load testing.
+
+## Troubleshooting
+
+- **Scale startup exits immediately:** Confirm `REDIS_ENABLED=true` and `REDIS_URL` is reachable (`SCALE_MODE=true` fails fast when Redis `PING` fails).
+- **Rate limit returns 429 during tests:** Chat enforces 5 attempts/10 s per user across matches; use distinct test accounts or wait for `Retry-After`.
+- **Service worker serves old assets after local rebuild:** Hard-reload (`Ctrl+Shift+R`) or unregister the worker in DevTools Application tab; each build versions `krikbuzz-shell-*` automatically.
+- **Ask returns "Limited AI" badge:** Normal when `LLM_MODE=degraded` (deterministic grounded fallback). See [docs/ai-setup.md](docs/ai-setup.md) to enable a real provider.
+
+## Future Improvements
+
+- Publish compiled ESM outputs for `@krikbuzz/*` to drop `tsx` from the runtime Docker image.
+- Run distributed multi-region load tests and evaluate partitioned log / recent-frame Redis caching for 100k+ fan-out.
+- Add per-team / quiet-hours wicket notification preferences and live `AI-4` provider trace dashboarding.
+- Complete native screen-reader (VoiceOver / TalkBack) manual sessions on physical iOS/Android devices.
