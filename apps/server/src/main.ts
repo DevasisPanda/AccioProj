@@ -26,12 +26,19 @@ async function verifyRedisReady(redis: Redis, timeoutMs = 5000): Promise<void> {
   }
 }
 
+let startupStage = 'config';
+
 async function main() {
+  startupStage = 'config';
   const scaleRequested = process.env.SCALE_MODE === 'true';
   const config = loadConfig(process.env, { requireAdmin: true, scale: scaleRequested });
   const pool = createPool(config.databaseUrl);
+  startupStage = 'migrate';
   await migrate(pool);
+  startupStage = 'seed';
   await seed(pool, { adminEmail: config.adminEmail!, adminPassword: config.adminPassword! });
+
+  startupStage = 'redis';
 
   const redis = config.redisEnabled
     ? new Redis(config.redisUrl!, { maxRetriesPerRequest: 1, commandTimeout: 1000 })
@@ -112,6 +119,7 @@ async function main() {
     subscriber.on('pmessage', onSubMessage);
   }
 
+  startupStage = 'subscribe';
   if (config.scaleMode) {
     if (!redis || !subscriber) {
       throw new Error('Redis is required when SCALE_MODE=true');
@@ -164,6 +172,7 @@ async function main() {
   const stopWorker = process.env.ENABLE_WORKER === 'false' ? async () => {} : startWorker(pool, config);
   const stopScheduler = config.enableSimulator ? startScheduler(pool, config.ballIntervalMs, wake) : () => {};
 
+  startupStage = 'listen';
   server.listen(config.port, '0.0.0.0', () => console.log('krikbuzz_ready', config.instanceId, config.port));
 
   let stopping = false;
@@ -202,6 +211,19 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error('startup_failed', error instanceof Error ? error.name : 'Unknown');
+  const name = error instanceof Error ? error.name : 'Unknown';
+  const message = error instanceof Error ? error.message : '';
+  // loadConfig() messages deliberately omit configured values and secrets.
+  if (message.startsWith('Invalid configuration: ')) {
+    console.error('startup_failed', startupStage, name, message);
+  } else {
+    const rawCode = error && typeof error === 'object' && 'code' in error ? (error as { code?: unknown }).code : undefined;
+    const safeCode = typeof rawCode === 'string' && /^[A-Z0-9_]{2,32}$/.test(rawCode) ? rawCode : undefined;
+    if (safeCode) {
+      console.error('startup_failed', startupStage, name, `code=${safeCode}`);
+    } else {
+      console.error('startup_failed', startupStage, name);
+    }
+  }
   process.exit(1);
 });
