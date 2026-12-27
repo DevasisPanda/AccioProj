@@ -2,7 +2,7 @@
 
 [Home](README.md) · [Assumptions](docs/requirements.md) · [File map](docs/structure.md) · [Wire formats](packages/contracts/README.md)
 
-**Design status** · proposed for implementation. The diagrams describe responsibilities and ordering. They are not deployment evidence.
+**Implementation status** · Implemented and verified across unit, PostgreSQL 16/Redis 7 integration, API contract, Playwright + Axe E2E, Python runner, and GitHub Actions CI (latest green run on `986836c`). Public HTTPS/WSS and physical-device push/voice proofs remain tracked separately in [README.md](README.md).
 
 ## One scorebook, several readers
 
@@ -88,6 +88,31 @@ The relay hands the ball to fan-out before a commentary job becomes runnable. It
 | Slow phone or huge replay | Bound buffered bytes and pending items. Protect other sockets. | Resume from the last applied sequence, page replay and reconcile recent patches. |
 | Browser goes offline | Retain the latest score and label its age. Disable stale writes. | Rejoin with saved cursor, merge replay, then enable actions. |
 | Two schedulers race | The second observes the updated due time after locking. | One scheduled commit for the slot. Check across restarts and two nodes. |
+
+## Data model
+
+PostgreSQL 16 stores all durable state (migrations under `packages/db/migrations/`):
+
+- **`users`:** canonical lowercase unique `email`, Argon2id `password_hash`, `role` (`fan` | `admin`).
+- **`matches`:** match metadata, monotonic `last_seq` (`bigint`), `match_cycle`, `current_innings`, `overs_limit`, `next_delivery_at`, cached `score_state`, and `next_prediction`.
+- **`rosters`:** immutable versioned 11-player rosters per team with `can_bowl`.
+- **`balls`:** append-only authoritative deliveries with unique `(match_id, seq)`, strict legality/extras/dismissal checks, immutable `score_after` & `slot_after`, and async-patched `commentary`.
+- **`predictions`:** unique `(match_id, match_cycle, user_id, innings, over_number)`, buckets `0-5`/`6-10`/`11+`, status `pending` | `scored` (`0`/`3`/`10`) | `void`.
+- **`chat_messages`:** approved-only fan messages (`1–300` Unicode code points), indexed `(match_id, created_at DESC, id DESC)`.
+- **`innings_summaries`:** unique `(match_id, match_cycle, innings)` with composite FK to the closing ball and exactly 3 grounded highlights.
+- **`outbox` / `jobs`:** durable event handoff (`event_key` unique, partial pending index) and leased background tasks (`commentary`, `summary`, `push`) with retry caps.
+- **`push_subscriptions` / `push_deliveries`:** account-bound Web Push endpoints and per-wicket deduplication ledger.
+
+## Key trade-offs
+
+| Decision | Benefit | Trade-off |
+| --- | --- | --- |
+| PostgreSQL monotonic `seq` + `FOR UPDATE` / `FOR SHARE` locks instead of Redis counters | Zero lost/duplicated balls across restarts, cycles, and multi-instance races; atomic prediction lock | Write throughput serializes per match; fine for live cricket (~0.5 writes/s), needs partitioning at massive match counts |
+| Buffer-and-drain WebSocket replay (`REPLAYING -> DRAINING -> LIVE`) | Gapless, duplicate-free client catch-up without dropping live events during catch-up | Reconnecting spikes hit DB replay reads; mitigated by keyset pages, bounded buffers, and optional Redis replay cache at 100k scale |
+| Redis fail-closed chat limiter + shared AI budgets | Cross-instance quota accuracy (`5/10 s`) and protection against burning paid/free LLM quotas | If Redis is down, chat returns `503` rather than allowing unthrottled spam; live balls and reads stay up |
+| Deterministic server fact sheets + closed moderation schema | Prevents hallucinated statistics and contradictory `{allowed:true, category:"threat"}` replies | Conservative refusal on open-ended questions outside the supported intent catalogue |
+| Free-tier single Docker service on Render | `$0` hosting for demo/evaluation with built-in Postgres + Valkey/Redis via `render.yaml` | Sleeps after 15 min idle (~30–60 s cold start) and free Postgres expires after 30 days (needs external Postgres or refresh before 31 Jan) |
+| Keeping `tsx` in runtime Docker image | Zero build-step duplication across workspace TypeScript packages | Slightly larger image/boot time until `@krikbuzz/*` emits compiled JS |
 
 ## Read next by concern
 

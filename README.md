@@ -227,6 +227,17 @@ npm run test:providers
 - **REL-1 / RUN-1 (public link):** Authorized HTTPS/WSS deployment URL required for public verification.
 - **100,000-fan capacity:** Discussed analytically with measured payload sizes in [docs/walkthrough.md](docs/walkthrough.md); not claimed without distributed load testing.
 
+## Test Logins & Access
+
+- **Public read & Ask:** Unauthenticated visitors can view the live scoreboard, commentary feed, expanded scorecard, charts, leaderboard, chat history, innings summaries, and **Ask the Match** immediately.
+- **Fan account:** Use **Log in → Sign up** in the app to register any synthetic fan email (`password` ≥ 8 characters). Signups always receive the `fan` role (self-elevation is blocked server-side).
+- **Admin account:** No admin password is hardcoded or committed. Local and hosted deployments seed one `admin` account from the private `ADMIN_EMAIL` and `ADMIN_PASSWORD` (≥ 12 non-placeholder characters) environment variables.
+
+## AI Usage Log
+
+- **Runtime AI integration:** Pluggable adapter (`packages/ai/src/provider.ts`) supporting Gemini, Groq, OpenRouter, and OpenAI; benchmarked and tested against **Groq `qwen/qwen3.8-27b`** (`100 RPD / 8,000 TPM` free-tier account, compact prompts reducing 20-over summary inputs from `2,184` → `304` tokens, `-86.1%`). Full sanitized latency, token telemetry, circuit-breaker, and 429 pacing logs live in [docs/evidence/ai.md](docs/evidence/ai.md).
+- **Development workflow:** Implementation, audit scripts, verification docs, and UI polish were built with AI-assisted coding and verified via TypeScript, ESLint, Vitest (unit/PG/Redis/contract), Python runner checks, Playwright + Axe E2E, `sloplint`, and GitHub Actions CI (`986836c` green). Every architectural decision, API contract, and SQL constraint is documented in [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/walkthrough.md](docs/walkthrough.md).
+
 ## Troubleshooting
 
 - **Scale startup exits immediately:** Confirm `REDIS_ENABLED=true` and `REDIS_URL` is reachable (`SCALE_MODE=true` fails fast when Redis `PING` fails).
