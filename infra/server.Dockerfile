@@ -6,7 +6,7 @@ COPY packages ./packages
 COPY apps ./apps
 COPY infra/config.ts ./infra/config.ts
 COPY tsconfig*.json ./
-RUN npm ci --no-audit --no-fund && npm run build
+RUN npm ci --include=dev --no-audit --no-fund && npm run build
 
 # Stage 2: Least-privileged non-root runtime image.
 # tsx stays in node_modules until workspace packages (@krikbuzz/*) publish compiled JS outputs.
