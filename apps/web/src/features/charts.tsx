@@ -212,7 +212,7 @@ function CumulativeRunsChart({
         {innings1Overs.length > 0 && <span><i className="swatch swatch--one" />{teamA}</span>}
         {innings2Overs.length > 0 && <span><i className="swatch swatch--two" />{teamB}</span>}
         <span><i className="swatch swatch--wicket" />Wicket</span>
-        {missingInnings1Note && <span>Innings 1 progression is loading or unavailable.</span>}
+        {missingInnings1Note && <span>Switch to Innings 1 above to load chase comparison.</span>}
       </figcaption>
     </figure>
   );
@@ -254,14 +254,21 @@ function RunRateChart({
             <text x={pad.left - 8} y={yFor(tick) + 4} textAnchor="end" className="chart-axis">{tick}</text>
           </g>
         ))}
-        {targetRate !== null && (
-          <g>
-            <line x1={pad.left} x2={width - pad.right} y1={yFor(targetRate)} y2={yFor(targetRate)} className="chart-target-line" />
-            <text x={width - pad.right} y={Math.max(12, yFor(targetRate) - 4)} textAnchor="end" className="chart-target-label">
-              Req {targetRate.toFixed(2)}
-            </text>
-          </g>
-        )}
+        {targetRate !== null && (() => {
+          const ty = yFor(targetRate);
+          const nearLast = overs.slice(-3).some((o) => Math.abs(yFor(o.runRate) - ty) < 18);
+          const labelY = nearLast ? Math.min(pad.top + plotH - 6, ty + 14) : Math.max(15, ty - 6);
+          const pillY = labelY - 11;
+          return (
+            <g>
+              <line x1={pad.left} x2={width - pad.right} y1={ty} y2={ty} className="chart-target-line" />
+              <rect x={width - pad.right - 56} y={pillY} width={56} height={15} rx={4} className="chart-target-bg" />
+              <text x={width - pad.right - 4} y={labelY} textAnchor="end" className="chart-target-label">
+                Par {targetRate.toFixed(2)}
+              </text>
+            </g>
+          );
+        })()}
         {overs.length > 0 && <path d={path} className="chart-line chart-line--one" />}
         {overs.map((o, i) => (
           <g key={o.over}>
@@ -273,7 +280,7 @@ function RunRateChart({
         ))}
       </svg>
       <figcaption>
-        <span>{targetRate !== null ? `Dashed line: required rate (${targetRate.toFixed(2)})` : "Runs per over cumulative average"}</span>
+        <span>{targetRate !== null ? `Dashed line: innings par rate (${targetRate.toFixed(2)}/ov)` : "Runs per over cumulative average"}</span>
       </figcaption>
     </figure>
   );

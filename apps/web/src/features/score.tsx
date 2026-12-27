@@ -20,9 +20,10 @@ export function Outcome({ ball }: { ball: Ball }) {
           ball.totalRuns === 0 ? "·" : String(ball.totalRuns);
   const tone = ball.isWicket ? "wicket" : ball.extrasType !== "none" ? "extra" :
     ball.runsOffBat === 4 ? "four" : ball.runsOffBat === 6 ? "six" : "normal";
+  const isDot = !ball.isWicket && ball.extrasType === "none" && ball.totalRuns === 0;
   return (
     <span
-      className={`outcome outcome--${tone}`}
+      className={`outcome outcome--${tone}${isDot ? " outcome--dot" : ""}`}
       aria-label={
         ball.isWicket
           ? "Wicket"
@@ -282,7 +283,7 @@ export function ScoreHeader({
         </div>
         <div className="progress-row">
           <div className="over-progress" aria-hidden="true">
-            <div style={{ width: `${Math.min(100, (score.legalBalls / (match.oversLimit * 6)) * 100)}%` }} />
+            <div style={{ transform: `scaleX(${Math.min(1, score.legalBalls / (match.oversLimit * 6))})` }} />
           </div>
           <span>{score.legalBalls} / {match.oversLimit * 6} legal balls</span>
         </div>
@@ -654,7 +655,6 @@ export function Feed({
     <section ref={feedTopRef} className="panel feed-panel" aria-labelledby="feed-heading">
       <div className="panel-heading">
         <div>
-          <p className="eyebrow">Ball by ball</p>
           <h2 id="feed-heading">Match commentary</h2>
         </div>
         <span className="live-small"><span className="live-dot" aria-hidden="true" /> Latest first</span>
@@ -788,9 +788,9 @@ export function Feed({
                 <div className="delivery-text">
                   <div className="delivery-players">
                     {ball.bowlerName} <span>to</span> {ball.strikerName}
-                    {ball.isWicket && <b className="wicket-label">WICKET</b>}
-                    {!ball.isWicket && ball.runsOffBat === 6 && <b className="six-label">SIX</b>}
-                    {!ball.isWicket && ball.runsOffBat === 4 && <b className="four-label">FOUR</b>}
+                    {ball.isWicket && <b className="wicket-label">Wicket</b>}
+                    {!ball.isWicket && ball.runsOffBat === 6 && <b className="six-label">Six</b>}
+                    {!ball.isWicket && ball.runsOffBat === 4 && <b className="four-label">Four</b>}
                   </div>
                   <p>{ball.commentary || line(ball)}</p>
                   {!ball.commentary && <small className="pending-commentary">Commentary updating…</small>}

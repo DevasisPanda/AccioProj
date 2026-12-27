@@ -1,4 +1,4 @@
-import { Mic, MicOff, Send, Sparkles, Volume2, VolumeX } from "lucide-react";
+import { ArrowUpRight, Mic, MicOff, Send, Sparkles, Volume2, VolumeX } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AiStatusResponseSchema, AskResponseSchema, type AiStatusResponse, type Match } from "@krikbuzz/contracts";
 import { getMatchResult } from "@krikbuzz/cricket";
@@ -227,7 +227,8 @@ export function AskPanel({
             key={suggestion}
             onClick={() => { setQuestion(suggestion); input.current?.focus(); }}
           >
-            {suggestion} <span aria-hidden="true">↗</span>
+            <span>{suggestion}</span>
+            <ArrowUpRight size={16} aria-hidden="true" />
           </button>
         ))}
       </div>

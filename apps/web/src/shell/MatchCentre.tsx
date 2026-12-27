@@ -178,7 +178,7 @@ export function MatchCentre() {
             <span className="brand-symbol" aria-hidden="true"><Zap size={21} fill="currentColor" /></span>
             <span>Krikbuzz<span className="brand-live">Live</span></span>
           </a>
-          <span className="topbar-context"><Radio size={16} aria-hidden="true" /> MATCH CENTRE</span>
+          <span className="topbar-context"><Radio size={15} aria-hidden="true" /> Match centre</span>
           <div className="header-actions">
             <button
               type="button"
@@ -214,7 +214,7 @@ export function MatchCentre() {
           </div>
         </div>
       </header>
-      <main className="width-limit match-layout" id="main-content" data-short-viewport={shortViewport ? "true" : undefined}>
+      <main className="width-limit match-layout" id="main-content" tabIndex={-1} data-short-viewport={shortViewport ? "true" : undefined}>
         <div className="match-title">
           <div className="title-context">
             <Radio size={15} aria-hidden="true" />

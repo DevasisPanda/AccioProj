@@ -93,7 +93,6 @@ export function AuthDrawer({ onClose, onSuccess }: { onClose: () => void; onSucc
     >
       <div className="drawer-header">
         <div>
-          <span className="eyebrow">Krikbuzz Live</span>
           <h2 id="auth-title">{mode === "login" ? "Welcome back" : "Join the match"}</h2>
         </div>
         <button type="button" aria-label="Close account dialog" className="icon-button" onClick={closeDialog}>
