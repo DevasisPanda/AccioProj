@@ -493,8 +493,11 @@ test("UI-2 CHAT-3 BUG-10 preserves newly typed chat draft across in-flight send 
       },
     }));
   let releasePost!: () => void;
+  let markPostStarted!: () => void;
+  const postStarted = new Promise<void>((resolve) => { markPostStarted = resolve; });
   await page.route("**/api/matches/demo/chat", async (route) => {
     if (route.request().method() !== "POST") return route.fallback();
+    markPostStarted();
     await new Promise<void>((resolve) => { releasePost = resolve; });
     const message: Message = {
       id: "msg-1",
@@ -513,10 +516,13 @@ test("UI-2 CHAT-3 BUG-10 preserves newly typed chat draft across in-flight send 
   await dialog.getByLabel("Email", { exact: true }).fill("c@example.invalid");
   await dialog.locator("input[type=password]").fill("password-123");
   await dialog.locator('button[type="submit"]').click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("button", { name: "Log out" })).toBeVisible();
 
   const input = page.getByRole("textbox", { name: "Your message" });
   await input.fill("First message");
   await page.getByRole("button", { name: "Send" }).click();
+  await postStarted;
   await input.fill("Second draft typed during send");
   releasePost();
   await expect(page.getByText("First message", { exact: true })).toBeVisible();

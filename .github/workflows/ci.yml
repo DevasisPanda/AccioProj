@@ -63,16 +63,20 @@ jobs:
       - run: npm test
       - run: npm run test:runner
       - run: npm run build
+        env:
+          NODE_ENV: production
       - run: npx playwright install --with-deps chromium
       - name: Browser and realtime integration
         run: |
           npm run dev > server.log 2>&1 &
           server_pid=$!
           trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          ready=0
           for attempt in $(seq 1 30); do
-            if curl --fail --silent http://localhost:3000/api/health; then break; fi
+            if curl --fail --silent http://localhost:3000/api/health; then ready=1; break; fi
             sleep 1
           done
+          test "$ready" -eq 1
           npm run test:e2e
           BASE_URL=http://localhost:3000 npm run test:realtime
       - name: Upload Playwright and realtime failure artifacts
